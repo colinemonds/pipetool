@@ -1,0 +1,21 @@
+[project]
+name = "microscope-asset-pipeline"
+version = "0.1.0"
+description = "CLI asset pipeline for the microscope game repository"
+requires-python = ">=3.12"
+dependencies = [
+    "portalocker>=2.10,<4",
+    "pydantic>=2.10,<3",
+    "ruamel.yaml>=0.18,<0.19",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3,<9",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
