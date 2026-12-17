@@ -14,7 +14,11 @@ from ruamel.yaml.error import YAMLError
 from ruamel.yaml.tokens import AliasToken, AnchorToken, TagToken
 
 from core.paths import WorkspacePaths
+from generators.codex import AstraSettings, ImageSettings
+from generators.tripo import TripoSettings
 from processors.local import PROCESSORS
+
+PROVIDER_SETTINGS = {"imagegen": ImageSettings, "astra": AstraSettings, "tripo": TripoSettings}
 
 
 class ConfigError(ValueError):
@@ -273,7 +277,7 @@ class Graph:
                 node.inputs[f"style_reference_{index}"] = confined(
                     self.paths.data_root, f"art/styles/{reference}"
                 )
-        schema = PROCESSORS[node.processor].settings
+        schema = PROVIDER_SETTINGS.get(node.processor) or PROCESSORS[node.processor].settings
         return schema.model_validate(settings).model_dump() if schema else settings
 
 

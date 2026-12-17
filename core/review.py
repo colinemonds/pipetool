@@ -6,6 +6,7 @@ from difflib import unified_diff
 from core import checks
 from core.build import Action, Prepared, Runner
 from core.config import ConfigError, Node
+from core.jobs import EXTERNAL
 from core.overrides import conflict_report, files_for_result, output_hashes
 from core.state import lock_path, pending_candidates, read_lock, review_decision
 from core.store import ArtifactError, BlockedError, Result, write_json
@@ -125,6 +126,7 @@ class Review:
         return {
             **entry, "asset": node.key.asset, "created_at": result.created_at, "kind": result.kind,
             "descriptor": result.descriptor.model_dump(), "origin": result.origin.model_dump(),
+            "provider": result.provider, "task_id": result.task_id, "usage": result.usage,
             "selected": selected_entry["candidate"] if selected_entry else None,
             "candidate_paths": {port: str(item.path) for port, item in candidate.items()},
             "selected_paths": {port: str(item.path) for port, item in selected.items()},
@@ -180,7 +182,10 @@ class Review:
         prepared = self.prepared(node)
         self.store.ensure_index()
         with closing(self.store.connect(self.runner.graph.paths.database)) as connection, connection:
-            result = self.runner.execute(node, prepared, connection, persistent=True)
+            if node.processor in EXTERNAL:
+                result, prepared, _ = self.runner.execute_provider(node, prepared, connection, force=True)
+            else:
+                result = self.runner.execute(node, prepared, connection, persistent=True)
             action = self.runner.queue_candidate(node, prepared, result, forced=True)
         entry = next(
             item for item in pending_candidates(read_lock(node), node.key.step)

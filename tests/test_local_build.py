@@ -53,9 +53,11 @@ def workspace(tmp_path):
 
 
 @pytest.fixture
-def invoke(capsys):
+def invoke(capsys, monkeypatch):
     def run(root, *args, exit_code=0):
-        assert main(root, [*args, "--json"]) == exit_code
+        with monkeypatch.context() as environment:
+            environment.chdir(root)
+            assert main(root, [*args, "--json"]) == exit_code
         return json.loads(capsys.readouterr().out)
     return run
 
@@ -329,8 +331,8 @@ type: weapon
 reference: {prompt: Iron sword with a worn grip.}
 """)
     report = invoke(tmp_path, "plan", "weapons/sword")
-    assert report["cost_bounds"]["credits"]["max"] == 0
-    assert actions(report, "weapons/sword")["reference"] == "blocked"
+    assert report["cost_bounds"]["credits"]["max"] is None
+    assert actions(report, "weapons/sword")["reference"] == "build"
     assert not (tmp_path / "pipetool/.cache").exists()
 
 

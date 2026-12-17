@@ -285,6 +285,8 @@ class Store:
     def record(
         self, key: Key, descriptor: Descriptor, staged: dict[str, Path], *,
         kind: str = "deterministic", persistent: bool = False,
+        result_id: str | None = None, provider: str | None = None, task_id: str | None = None,
+        usage: dict | None = None,
     ) -> tuple[Path, Result]:
         fp = fingerprint(descriptor.model_dump())
         outputs = {
@@ -301,9 +303,10 @@ class Store:
                     output.integrity,
                 )
         result = Result(
-            version=1, result_id=str(uuid4()), fingerprint=fp, descriptor=descriptor,
+            version=1, result_id=result_id or str(uuid4()), fingerprint=fp, descriptor=descriptor,
             created_at=datetime.now(timezone.utc).isoformat(), kind=kind,
             origin=Origin(asset=key.asset, step=key.step), outputs=outputs,
+            provider=provider, task_id=task_id, usage=usage,
         )
         path = self.manifest_path(result, persistent=persistent)
         write_json(path, result.model_dump(exclude_none=True))

@@ -1,22 +1,28 @@
 """Plan and execute the reachable local graph without relying on materialized outputs."""
 
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 from pydantic import ValidationError
 
 from core import checks
-from core.config import ConfigError, Graph, Key, Node, OutputRef, confined
+from core.config import ConfigError, Graph, Key, Node, OutputRef, confined, load_graph
+from core.jobs import EXTERNAL, Jobs
 from core.overrides import Overrides, candidate_entry, files_for_result, output_hashes
+from core.provider_config import ProviderConfig
 from core.state import apply_updates, lock_path, pending_candidates, prepare_updates, read_lock, review_decision
 from core.store import (
     ArtifactError, BlockedError, Descriptor, File, Output, RestoreRequired, Result, Store,
     fingerprint, hash_file, read_json, verified_copy, write_json,
 )
 from processors import local
+from generators import codex, tripo
+from processors import formats
 
 READY = {"source", "alias", "current", "reuse", "restore", "built"}
 ISSUE_CODES = {"failed": 4, "invalid": 2, "blocked": 3}
@@ -44,6 +50,9 @@ class Action:
             "candidate": self.result.result_id if self.result else None,
             "pending": self.candidates,
             "checks": self.receipts,
+            **({"provider": EXTERNAL[node.processor]} if node.processor in EXTERNAL else {}),
+            **({"task_id": self.result.task_id, "usage": self.result.usage}
+               if self.result and self.result.provider else {}),
         }
 
 
@@ -67,10 +76,17 @@ def generated_path(node: Node, relative: str) -> Path:
 
 
 class Runner:
-    def __init__(self, graph: Graph):
+    def __init__(
+        self, graph: Graph, *, offline=False, remote_wait=nullcontext,
+        providers: ProviderConfig = ProviderConfig(),
+    ):
         self.graph = graph
         self.store = Store(graph.paths)
         self.overrides = Overrides(self.store)
+        self.jobs = Jobs(self.store, providers)
+        self.offline = offline
+        self.remote_wait = remote_wait
+        self.run_id = str(uuid4())
         self.actions: dict[Key, Action] = {}
 
     @cached_property
@@ -154,12 +170,22 @@ class Runner:
                 node.processor, "using input bytes directly", changes, outputs,
                 input_files=inputs, receipts=reports,
             )
-        if processor.run is None:
+        external = node.processor in EXTERNAL
+        if processor.run is None and not external:
             return Action("blocked", f"processor {node.processor} is unavailable", changes)
+        if external:
+            self.check_provider_contract(node, settings, inputs)
+            script = tripo if node.processor == "tripo" else codex
+            dependencies = {
+                "processor_script": hash_file(Path(script.__file__))[0],
+                "file_formats": hash_file(Path(formats.__file__))[0],
+            }
+        else:
+            dependencies = {"processor_script": self.script_hash}
         descriptor = Descriptor(
             version=1, processor=node.processor, revision=processor.revision, settings=settings,
             inputs={port: item.digest for port, item in inputs.items()}, outputs=node.outputs,
-            dependencies={"processor_script": self.script_hash},
+            dependencies=dependencies,
         )
         fp = fingerprint(descriptor.model_dump())
         return Prepared(descriptor, fp, inputs, changes, lock, selected)
@@ -250,7 +276,11 @@ class Runner:
             )
         if unreviewed:
             result = unreviewed[-1]
-            if node.approval == "automatic":
+            forced = result.provider and any(
+                job.get("forced") and job["request_id"] == result.result_id
+                for _, job in self.jobs.entries(node.key)
+            )
+            if node.approval == "automatic" and not forced:
                 if selected.get("fingerprint") == fp and not generative:
                     self.check_reproducibility(selected, files_for_result(self.store, result), node.outputs)
                 return self.accepted(
@@ -258,7 +288,7 @@ class Runner:
                     select=connection is not None,
                 )
             if connection is not None:
-                return self.queue_candidate(node, prepared, result)
+                return self.queue_candidate(node, prepared, result, forced=bool(forced))
             return Action("blocked", "a matching result needs approval", prepared.changes, fp=fp)
         if any(entry.get("decision") == "rejected" for entry in decisions.values()):
             return Action(
@@ -270,11 +300,69 @@ class Runner:
             else "resolved inputs or processor contract changed"
         )
         if connection is None:
+            if node.processor in EXTERNAL:
+                active = [job for _, job in self.jobs.entries(node.key) if job["state"] in {
+                    "prepared", "submitting", "submitted", "downloaded", "uncertain",
+                }]
+                if active:
+                    job = active[-1]
+                    resumable = job["fingerprint"] == fp and job["state"] in {"prepared", "submitted", "downloaded"}
+                    reason = f"provider job {job['request_id']} is {job['state']}"
+                    return Action("build" if resumable else "blocked", reason, prepared.changes, fp=fp)
             return Action("build", reason, prepared.changes, fp=fp)
-        result = self.execute(node, prepared, connection, persistent=node.approval == "manual")
-        if node.approval == "manual":
-            return self.queue_candidate(node, prepared, result)
+        forced = False
+        if node.processor in EXTERNAL:
+            result, prepared, forced = self.execute_provider(node, prepared, connection)
+        else:
+            result = self.execute(node, prepared, connection, persistent=node.approval == "manual")
+        if node.approval == "manual" or forced:
+            return self.queue_candidate(node, prepared, result, forced=forced)
         return self.accepted(node, prepared, result, "built", reason, select=True)
+
+    @staticmethod
+    def check_provider_contract(node: Node, settings: dict, inputs: dict[str, File]) -> None:
+        suffix = Path(node.outputs["main"]).suffix.lower()
+        if set(node.outputs) != {"main"}:
+            raise ConfigError(f"{node.key}: provider requires a single main output")
+        if node.processor == "tripo" and (set(inputs) != {"main"} or suffix != ".glb"):
+            raise ConfigError(f"{node.key}: Tripo requires a main image input and GLB output")
+        if node.processor == "imagegen" and (suffix != ".png" or not settings["prompt"].strip()):
+            raise ConfigError(f"{node.key}: image generation requires a prompt and PNG output")
+        if node.processor == "astra" and (
+            set(inputs) != {"main"} or suffix not in {".glb", ".blend"} or not settings["instructions"].strip()
+        ):
+            raise ConfigError(f"{node.key}: Astra requires a main model, instructions and GLB or Blender output")
+
+    def execute_provider(self, node, prepared, connection, *, force=False):
+        @contextmanager
+        def wait():
+            connection.commit()
+            with self.remote_wait():
+                yield
+
+        referenced = {prepared.selected.get("candidate")}
+        referenced.update(
+            item.get("candidate") for name in ("pending", "decisions")
+            for item in prepared.lock.get(name, []) if item.get("step") == node.key.step
+        )
+        (path, result), forced = self.jobs.execute(
+            node.key, prepared.descriptor, prepared.inputs, force=force, offline=self.offline,
+            referenced=referenced, run_id=self.run_id, wait=wait,
+        )
+        graph = load_graph(self.graph.paths)
+        updated = graph.nodes.get(node.key)
+        if updated is None or updated.checks != node.checks or updated.approval != node.approval:
+            raise BlockedError("recipe changed during the provider job; review the new plan")
+        verify = Runner(graph, offline=True)
+        verify.process(graph.ancestors(updated.dependencies), validate=True)
+        current = verify.prepare(updated)
+        if (
+            isinstance(current, Action) or current.fingerprint != prepared.fingerprint
+            or current.selected != prepared.selected
+        ):
+            raise BlockedError("inputs or selection changed during the provider job; result retained")
+        self.store.index_result(connection, path, result)
+        return result, current, forced
 
     def accepted(
         self, node: Node, prepared: Prepared, result: Result, action: str, reason: str,
@@ -315,8 +403,10 @@ class Runner:
         self.store.persist_result(result)
         reports = checks.receipts(node.checks, prepared.inputs, files_for_result(self.store, result))
         lock = read_lock(node)
-        lock.setdefault("pending", []).append(candidate_entry(node, result, reports, forced=forced))
-        write_json(lock_path(node), lock)
+        pending = lock.setdefault("pending", [])
+        if not any(item["candidate"] == result.result_id for item in pending):
+            pending.append(candidate_entry(node, result, reports, forced=forced))
+            write_json(lock_path(node), lock)
         failed = any(not report["passed"] for report in reports)
         return Action(
             "failed" if failed else "blocked",

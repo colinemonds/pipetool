@@ -1,7 +1,7 @@
 """Parse CLI requests and render pipeline reports."""
 
 import argparse
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -11,15 +11,17 @@ import portalocker
 from pydantic import ValidationError
 
 from core.build import ISSUE_CODES, READY, Runner
-from core.config import ConfigError, Graph, confined, load_graph
+from core.config import ConfigError, Graph, Key, asset_id, confined, identifier, load_graph
+from core.jobs import Jobs
 from core.paths import WorkspacePaths
+from core.provider_config import ProviderConfig
 from core.release import Releases
 from core.review import Review
 from core.store import ArtifactError, BlockedError, RestoreRequired, Store
 
 
 REVIEW_COMMANDS = {"regenerate", "review", "approve", "reject", "edit", "conflicts", "resolve", "revert"}
-WRITE_COMMANDS = (REVIEW_COMMANDS - {"review", "conflicts"}) | {"build", "cache", "restore"}
+WRITE_COMMANDS = (REVIEW_COMMANDS - {"review", "conflicts"}) | {"build", "cache", "restore", "reconcile"}
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,11 @@ class Request:
     instructions: str
     reason: str | None
     revision: str | None
+    offline: bool
+    job: str | None
+    task: str | None
+    recovered: Path | None
+    config: Path | None
 
 
 class Parser(argparse.ArgumentParser):
@@ -46,6 +53,7 @@ class Parser(argparse.ArgumentParser):
 def parse(argv: list[str]) -> Request:
     parser = Parser(prog="pipeline.py")
     parser.add_argument("--json", action="store_true", help="emit a versioned JSON report")
+    parser.add_argument("--config", type=Path, help="provider settings file (default: .pipetool.config in the working directory)")
     commands = parser.add_subparsers(dest="command", required=True)
     for name, help_text in (
         ("status", "inspect the workspace and current results"),
@@ -64,16 +72,28 @@ def parse(argv: list[str]) -> Request:
         ("resolve", "reconcile a working copy with its new base"),
         ("revert", "remove a working copy's active override"),
         ("restore", "materialize an accepted release from versioned artifacts"),
+        ("jobs", "show provider jobs recorded by this checkout"),
+        ("reconcile", "record the verified outcome of an interrupted provider job"),
         ("cache", "manage the derived index"),
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        command.add_argument("--config", type=Path, default=argparse.SUPPRESS)
         if name == "cache":
             cache_commands = command.add_subparsers(dest="cache_command", required=True)
             rebuild = cache_commands.add_parser("rebuild", help="verify manifests and replace the index")
             rebuild.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+            rebuild.add_argument("--config", type=Path, default=argparse.SUPPRESS)
         elif name in ("explain", "dependents"):
             command.add_argument("targets", nargs=1, metavar="ID")
+        elif name == "reconcile":
+            command.add_argument("targets", nargs=1, metavar="ID")
+            command.add_argument("--step", required=True)
+            command.add_argument("--job", required=True)
+            choice = command.add_mutually_exclusive_group(required=True)
+            choice.add_argument("--task")
+            choice.add_argument("--output", dest="recovered", type=Path)
+            choice.add_argument("--abandon", action="store_true")
         elif name in REVIEW_COMMANDS:
             optional = name in ("review", "conflicts")
             command.add_argument("target", nargs="?" if optional else None, metavar="ID")
@@ -107,12 +127,17 @@ def parse(argv: list[str]) -> Request:
         raise ConfigError("--revision requires exactly one asset ID")
     if getattr(args, "candidate", None) == "":
         raise ConfigError("--candidate requires a candidate ID or unique prefix")
+    if getattr(args, "job", None) == "":
+        raise ConfigError("--job requires a job ID or unique prefix")
     return Request(
         args.command, targets, args.json,
         getattr(args, "dot", False), getattr(args, "cache_command", None),
         getattr(args, "step", None), getattr(args, "candidate", None),
         getattr(args, "filename", None), getattr(args, "strategy", None),
         getattr(args, "instructions", ""), getattr(args, "reason", None), getattr(args, "revision", None),
+        getattr(args, "offline", False), getattr(args, "job", None), getattr(args, "task", None),
+        getattr(args, "recovered", None),
+        args.config,
     )
 
 
@@ -133,9 +158,9 @@ def workspace_lock(paths: WorkspacePaths):
     return portalocker.Lock(confined(paths.cache_root, "workspace.lock"), mode="a", timeout=10)
 
 
-def run_review(request: Request, graph: Graph, report: dict) -> int:
+def run_review(request: Request, runner: Runner, report: dict) -> int:
     asset = request.targets[0] if request.targets else None
-    review = Review(Runner(graph))
+    review = Review(runner)
     command = request.command
     if command in ("review", "approve", "reject"):
         candidates = review.candidates(asset, request.step, request.candidate)
@@ -233,15 +258,15 @@ def publish(runner: Runner, targets: tuple[str, ...], report: dict) -> None:
     report["publications"] = publications
 
 
-def run_graph(request: Request, graph: Graph, report: dict) -> int:
+def run_graph(request: Request, graph: Graph, report: dict, providers: ProviderConfig, remote_wait=nullcontext) -> int:
+    runner = Runner(graph, offline=request.offline, remote_wait=remote_wait, providers=providers)
     if request.command in REVIEW_COMMANDS:
-        return run_review(request, graph, report)
+        return run_review(request, runner, report)
     targets = request.targets or tuple(sorted(graph.targets))
     unknown = set(targets) - graph.targets.keys()
     if unknown:
         raise ConfigError(f"unknown assets: {', '.join(sorted(unknown))}")
     report["targets"] = list(dict.fromkeys(targets))
-    runner = Runner(graph)
     scope = graph.scope(targets)
     if request.command == "status":
         report["workspace"] = {
@@ -269,6 +294,14 @@ def run_graph(request: Request, graph: Graph, report: dict) -> int:
     report["actions"] = [
         runner.actions[key].report(graph.nodes[key]) for key in graph.order if key in scope
     ]
+    if not request.offline and any(
+        entry.get("provider") and (
+            entry["action"] in {"build", "conditional", "built"}
+            or entry["action"] in {"blocked", "failed"} and entry.get("candidate")
+        )
+        for entry in report["actions"]
+    ):
+        report["cost_bounds"]["credits"]["max"] = None
     report["issues"] = [
         {"asset": item["asset"], "step": item["step"], "kind": item["action"], "message": item["reason"]}
         for item in report["actions"] if item["action"] in ISSUE_CODES
@@ -295,8 +328,18 @@ def run_graph(request: Request, graph: Graph, report: dict) -> int:
 def run(request: Request, paths: WorkspacePaths, report: dict) -> int:
     confined(paths.repo_root, "pipeline")
     confined(paths.repo_root, "pipetool/.cache")
-    write = request.command in WRITE_COMMANDS
-    with workspace_lock(paths) if write else nullcontext():
+    providers = ProviderConfig.load(request.config)
+    lock = workspace_lock(paths) if request.command in WRITE_COMMANDS else None
+
+    @contextmanager
+    def remote_wait():
+        lock.release()
+        try:
+            yield
+        finally:
+            lock.acquire()
+
+    with lock if lock is not None else nullcontext():
         if request.command == "cache":
             count, issues = Store(paths).rebuild()
             report["indexed_results"] = count
@@ -318,7 +361,16 @@ def run(request: Request, paths: WorkspacePaths, report: dict) -> int:
                 except (ArtifactError, BlockedError, ConfigError, OSError, ValidationError) as error:
                     report["issues"].append(issue(asset, error))
             return issue_exit(report)
-        return run_graph(request, load_graph(paths), report)
+        if request.command in ("jobs", "reconcile"):
+            jobs = Jobs(Store(paths))
+            if request.command == "reconcile":
+                key = Key(asset_id(request.targets[0]), identifier(request.step))
+                report["jobs"] = [jobs.reconcile(key, request.job, request.task, request.recovered)]
+            else:
+                targets = {asset_id(item) for item in request.targets}
+                report["jobs"] = [job for _, job in jobs.entries() if not targets or job["asset"] in targets]
+            return 0
+        return run_graph(request, load_graph(paths), report, providers, remote_wait if lock else nullcontext)
 
 
 def render(report: dict, *, as_json: bool, dot: bool = False) -> None:
@@ -346,6 +398,11 @@ def render(report: dict, *, as_json: bool, dot: bool = False) -> None:
         print("Dependents: " + (", ".join(report["dependents"]) or "(none)"))
     if "indexed_results" in report:
         print(f"Indexed results: {report['indexed_results']}")
+    for job in report.get("jobs", []):
+        remote = f" ({job['remote_id']})" if job.get("remote_id") else ""
+        print(f"{job['asset']}:{job['step']} {job['request_id']} {job['provider']} {job['state']}{remote}")
+    if report.get("jobs") == []:
+        print("No provider jobs.")
     for item in report["actions"]:
         print(f"{item['asset']}:{item['step']} {item['action']} ({item['reason']})")
         if item["pending"]:
@@ -357,6 +414,8 @@ def render(report: dict, *, as_json: bool, dot: bool = False) -> None:
         origin = candidate["origin"]
         print(f"  Origin: {origin['asset']}:{origin['step']} at {candidate['created_at']}")
         print(f"  Processor: {candidate['descriptor']['processor']}")
+        if candidate["provider"]:
+            print(f"  Provider: {candidate['provider']} ({candidate['task_id'] or 'no task ID'})")
         print(f"  Selected: {candidate['selected'] or '(none)'}")
         if candidate["stale"]:
             print(f"  Stale: {candidate['stale']}")
