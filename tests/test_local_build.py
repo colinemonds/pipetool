@@ -156,7 +156,7 @@ def test_corrupt_artifact_preserves_selection_and_runs_independent_work(workspac
     invoke(workspace, "build")
     before = selected(workspace)
     digest = before["outputs"]["generated/primary.txt"]
-    blob = workspace / f"pipetool/.cache/artifacts/{digest[:2]}/{digest}"
+    blob = workspace / f"pipeline/artifacts/{digest[:2]}/{digest}"
     blob.write_bytes(b"corrupt")
     asset(workspace, "two", "producer:\n  text: independent\n  ports: {extra: other}\n")
     failed = invoke(workspace, "build", exit_code=4)
@@ -169,21 +169,10 @@ def test_corrupt_artifact_preserves_selection_and_runs_independent_work(workspac
 
 def test_missing_persistent_artifact_requires_restoration(workspace, invoke):
     invoke(workspace, "build")
-    cache = workspace / "pipetool/.cache/artifacts"
     selection = selected(workspace)
-    fp = selection["fingerprint"]
-    relative = Path(fp[:2]) / fp / f"{selection['candidate']}.json"
-    record = (cache / "records" / relative).read_bytes()
-    persistent_record = workspace / "pipeline/records" / relative
-    persistent_record.parent.mkdir(parents=True)
-    persistent_record.write_bytes(record)
-    (cache / "records" / relative).unlink()
-    for digest in selection["outputs"].values():
-        blob = cache / digest[:2] / digest
-        persistent_blob = workspace / "pipeline/artifacts" / digest[:2] / digest
-        persistent_blob.parent.mkdir(parents=True, exist_ok=True)
-        blob.rename(persistent_blob)
     assert actions(invoke(workspace, "build"))["producer"] == "current"
+    digest = selection["outputs"]["generated/primary.txt"]
+    persistent_blob = workspace / f"pipeline/artifacts/{digest[:2]}/{digest}"
     persistent_blob.unlink()
     report = invoke(workspace, "build", exit_code=3)
     assert "restore persistent artifact" in report["issues"][0]["message"]
@@ -191,12 +180,13 @@ def test_missing_persistent_artifact_requires_restoration(workspace, invoke):
 
 
 def test_missing_disposable_bytes_and_tampered_materialization(workspace, invoke):
-    invoke(workspace, "build")
+    asset(workspace, "one", "approval: {result: manual}\n")
+    invoke(workspace, "build", exit_code=3)
     before = selected(workspace)
     digest = before["outputs"]["generated/primary.txt"]
     blob = workspace / f"pipetool/.cache/artifacts/{digest[:2]}/{digest}"
     blob.unlink()
-    assert actions(invoke(workspace, "build")) == {"producer": "built", "result": "current"}
+    assert actions(invoke(workspace, "build", exit_code=3)) == {"producer": "built", "result": "blocked"}
     generated = workspace / "pipeline/assets/one/producer/generated/primary.txt"
     generated.write_bytes(b"hand edit")
     invoke(workspace, "build", exit_code=4)
@@ -342,3 +332,249 @@ reference: {prompt: Iron sword with a worn grip.}
     assert report["cost_bounds"]["credits"]["max"] == 0
     assert actions(report, "weapons/sword")["reference"] == "blocked"
     assert not (tmp_path / "pipetool/.cache").exists()
+
+
+REVIEW_RECIPE = """\
+version: 1
+type: fixture
+targets: [result]
+steps:
+  producer:
+    uses: fixture.generate
+    outputs: {main: candidate.txt}
+    checks: [file_nonempty]
+  result:
+    uses: fixture.copy
+    inputs: {main: {step: producer, output: main}}
+    outputs: {main: result.txt}
+    checks: [file_nonempty]
+"""
+
+
+def read_lockfile(root, asset_id="one"):
+    path = root / f"pipeline/assets/{asset_id}/asset.lock.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def approve(invoke, root, candidate, exit_code=0):
+    return invoke(
+        root, "approve", "one", "--step", "producer", "--candidate", candidate, exit_code=exit_code,
+    )
+
+
+def pending_id(report):
+    return report["candidates"][-1]["candidate"]
+
+
+def test_candidate_review_rejection_and_historical_approval(workspace, invoke):
+    put(workspace, "pipeline/recipes/fixture.yaml", REVIEW_RECIPE)
+    asset(workspace, "one", "producer: {text: A}\n")
+    invoke(workspace, "build", "one", exit_code=3)
+    first = pending_id(invoke(workspace, "review", "one"))
+    alternative = pending_id(invoke(workspace, "regenerate", "one", "--step", "producer"))
+    report = invoke(workspace, "review", "one", "--step", "producer")
+    assert len(report["candidates"]) == 2
+    assert report["candidates"][0]["outputs"] != report["candidates"][1]["outputs"]
+    assert report["candidates"][0]["checks"][0]["passed"]
+    assert not (workspace / "pipeline/assets/one/producer/manual").exists()
+    invoke(workspace, "review", "one", "--candidate", "", exit_code=2)
+    approve(invoke, workspace, first[:12])
+    first_build = invoke(workspace, "build", "one")["publications"][0]
+    invoke(workspace, "reject", "one", "--step", "producer", "--candidate", alternative, "--reason", "Preferred A")
+    assert selected(workspace)["candidate"] == first
+    assert read_lockfile(workspace)["decisions"][-1]["reason"] == "Preferred A"
+
+    asset(workspace, "one", "producer: {text: B}\n")
+    awaiting = invoke(workspace, "build", "one", exit_code=3)
+    assert awaiting["publications"][0]["revision"] == first_build["revision"]
+    assert awaiting["publications"][0]["previous"]
+    stale = pending_id(invoke(workspace, "review", "one"))
+    asset(workspace, "one", "producer: {text: C}\n")
+    approve(invoke, workspace, stale, exit_code=3)
+    assert selected(workspace)["candidate"] == first
+
+    asset(workspace, "one", "producer: {text: B}\n")
+    invoke(workspace, "reject", "one", "--step", "producer", "--candidate", stale)
+    blocked = invoke(workspace, "build", "one", exit_code=3)
+    assert "use regenerate" in blocked["issues"][0]["message"]
+    second = pending_id(invoke(workspace, "regenerate", "one", "--step", "producer"))
+    approve(invoke, workspace, second)
+    second_build = invoke(workspace, "build", "one")["publications"][0]
+    assert second_build["revision"] != first_build["revision"]
+
+    asset(workspace, "one", "producer: {text: A}\n")
+    invoke(workspace, "cache", "rebuild")
+    restored = invoke(workspace, "build", "one")
+    assert actions(restored)["producer"] == "reuse"
+    assert selected(workspace)["candidate"] == first
+    assert restored["publications"][0]["revision"] == first_build["revision"]
+
+
+def test_failed_checks_and_changed_candidate_bytes_block_approval(workspace, invoke):
+    recipe = REVIEW_RECIPE.replace("fixture.generate", "fixture.write")
+    put(workspace, "pipeline/recipes/fixture.yaml", recipe)
+    asset(workspace, "one", "approval: {producer: manual}\n")
+    invoke(workspace, "build", "one", exit_code=4)
+    failed = invoke(workspace, "review", "one")["candidates"][0]
+    assert not failed["checks"][0]["passed"]
+    approve(invoke, workspace, failed["candidate"], exit_code=4)
+
+    asset(workspace, "one", "approval: {producer: manual}\nproducer: {text: passing}\n")
+    invoke(workspace, "build", "one", exit_code=3)
+    current = invoke(workspace, "review", "one")["candidates"][-1]
+    Path(current["candidate_paths"]["main"]).write_bytes(b"modified candidate")
+    approve(invoke, workspace, current["candidate"], exit_code=4)
+    assert not read_lockfile(workspace)["steps"]
+
+
+def test_corrupt_regeneration_keeps_accepted_result_buildable(workspace, invoke):
+    put(workspace, "pipeline/recipes/fixture.yaml", REVIEW_RECIPE)
+    invoke(workspace, "build", exit_code=3)
+    first = pending_id(invoke(workspace, "review", "one"))
+    approve(invoke, workspace, first)
+    invoke(workspace, "build")
+    replacement = invoke(workspace, "regenerate", "one", "--step", "producer")["candidates"][0]
+    Path(replacement["candidate_paths"]["main"]).write_bytes(b"modified candidate")
+    assert actions(invoke(workspace, "build"))["producer"] == "current"
+    approve(invoke, workspace, replacement["candidate"], exit_code=4)
+    assert selected(workspace)["candidate"] == first
+
+
+@pytest.mark.parametrize("strategy", ["discard", "keep", "replace", "reapply"])
+def test_human_override_conflict_resolutions(workspace, invoke, strategy):
+    recipe = REVIEW_RECIPE.replace("fixture.generate", "fixture.write")
+    put(workspace, "pipeline/recipes/fixture.yaml", recipe)
+    old = "title\nbody\nfooter\n"
+    edited = "title\nbody\nhuman footer\n"
+    new = "new title\nbody\nfooter\n"
+    asset(workspace, "one", f"producer: {{text: {json.dumps(old)}}}\n")
+    initial = invoke(workspace, "build")["publications"][0]
+    original = selected(workspace)
+    edit = invoke(workspace, "edit", "one", "--step", "producer")["working_copies"][0]
+    copy = Path(edit)
+    assert copy.read_bytes() == old.encode()
+    unchanged = invoke(workspace, "build")
+    assert actions(unchanged) == {"producer": "current", "result": "current"}
+    assert unchanged["publications"][0]["revision"] == initial["revision"]
+    copy.write_bytes(edited.encode())
+    edited_release = invoke(workspace, "build")["publications"][0]
+    assert selected(workspace) == original
+    assert Path(edited_release["path"], "result/result.txt").read_bytes() == edited.encode()
+
+    asset(workspace, "one", f"producer: {{text: {json.dumps(new)}}}\n")
+    blocked = invoke(workspace, "build", exit_code=3)
+    assert blocked["publications"][0]["revision"] == edited_release["revision"]
+    conflict = invoke(workspace, "conflicts", "one")["conflicts"][0]
+    assert Path(conflict["old_base"]["path"]).read_bytes() == old.encode()
+    assert Path(conflict["edit"]["path"]).read_bytes() == edited.encode()
+    assert Path(conflict["new_base"]["path"]).read_bytes() == new.encode()
+    response = invoke(workspace, "resolve", "one", "--step", "producer", f"--{strategy}")
+    if strategy == "reapply":
+        proposal = response["candidates"][0]
+        assert proposal["purpose"] == "reapply"
+        assert invoke(workspace, "conflicts", "one")["conflicts"]
+        assert copy.read_bytes() == edited.encode()
+        copy.write_bytes((edited + "new edit\n").encode())
+        approve(invoke, workspace, proposal["candidate"], exit_code=3)
+        copy.write_bytes(edited.encode())
+        approve(invoke, workspace, proposal["candidate"])
+    assert not invoke(workspace, "conflicts", "one")["conflicts"]
+    published = invoke(workspace, "build")["publications"][0]
+    expected = {
+        "discard": new, "replace": new, "keep": edited, "reapply": "new title\nbody\nhuman footer\n",
+    }[strategy]
+    assert Path(published["path"], "result/result.txt").read_bytes() == expected.encode()
+    resolution = read_lockfile(workspace)["resolutions"][-1]
+    assert resolution["strategy"] == strategy
+    saved_edit = resolution["edit_before"]
+    assert (workspace / f"pipeline/artifacts/{saved_edit[:2]}/{saved_edit}").read_bytes() == edited.encode()
+    if strategy == "discard":
+        assert not copy.exists()
+    else:
+        invoke(workspace, "revert", "one", "--step", "producer")
+        assert not copy.exists()
+
+
+def test_restore_publication_without_cache_and_with_unbuildable_definition(workspace, invoke):
+    import shutil
+
+    first = invoke(workspace, "build", "one")["publications"][0]
+    asset(workspace, "one", "producer: {ports: {extra: new release}}\n")
+    second = invoke(workspace, "build", "one")["publications"][0]
+    build = workspace / "pipeline/build"
+    cache = workspace / "pipetool/.cache"
+    shutil.rmtree(build)
+    shutil.rmtree(cache)
+    asset(workspace, "one", "unbuildable_step: true\n")
+    report = invoke(workspace, "restore", "one", "--offline")
+    assert report["publications"][0]["revision"] == second["revision"]
+    assert Path(second["path"], "result/result.txt").read_bytes() == b"new release"
+    assert not (cache / "pipeline.sqlite").exists()
+    pointer = build / "one/current.json"
+    pointer.write_bytes(b"bad pointer")
+    invoke(workspace, "restore", "one", "--offline")
+    assert json.loads(pointer.read_text())["revision"] == second["revision"]
+    old = invoke(workspace, "restore", "one", "--revision", first["revision"][:12])
+    assert not old["publications"][0]["current"]
+    assert Path(first["path"], "result/result.txt").read_bytes() == b"secondary"
+    assert json.loads(pointer.read_text())["revision"] == second["revision"]
+
+
+def test_changed_check_blocks_publication_without_regenerating(workspace, invoke):
+    recipe = REVIEW_RECIPE.replace("fixture.generate", "fixture.write").replace(
+        "    checks: [file_nonempty]\n", "", 1,
+    ).replace("{main: {step: producer, output: main}}", "{main: {file: authored.txt}}")
+    recipe = recipe.replace("    outputs: {main: result.txt}\n", "    requires: [producer]\n    outputs: {main: result.txt}\n")
+    path = put(workspace, "pipeline/recipes/fixture.yaml", recipe)
+    put(workspace, "pipeline/assets/one/authored.txt", "valid release")
+    previous = invoke(workspace, "build", "one")["publications"][0]
+    producer = selected(workspace)
+    path.write_text(
+        recipe.replace("    outputs: {main: candidate.txt}", "    outputs: {main: candidate.txt}\n    checks: [file_nonempty]"),
+        encoding="utf-8",
+    )
+    failed = invoke(workspace, "build", "one", exit_code=4)
+    assert actions(failed) == {"producer": "failed", "result": "blocked"}
+    assert selected(workspace) == producer
+    assert failed["publications"][0]["revision"] == previous["revision"]
+    assert Path(previous["path"], "result/result.txt").read_bytes() == b"valid release"
+
+
+def test_review_refreshes_changed_checks_without_regenerating(workspace, invoke):
+    recipe = REVIEW_RECIPE.replace("    checks: [file_nonempty]\n", "", 1)
+    path = put(workspace, "pipeline/recipes/fixture.yaml", recipe)
+    invoke(workspace, "build", "one", exit_code=3)
+    initial = invoke(workspace, "review", "one")["candidates"][0]
+    assert initial["checks"] == []
+    path.write_text(REVIEW_RECIPE, encoding="utf-8")
+    updated = invoke(workspace, "review", "one")["candidates"][0]
+    assert updated["candidate"] == initial["candidate"]
+    assert updated["current_checks"][0]["passed"]
+    assert updated["stale"] is None
+    decision = approve(invoke, workspace, initial["candidate"])["decision"]
+    assert decision["checks"] == updated["current_checks"]
+    assert selected(workspace)["candidate"] == initial["candidate"]
+
+
+def test_release_pointer_recovers_after_interrupted_publication(workspace, invoke, monkeypatch):
+    from core import release
+
+    first = invoke(workspace, "build", "one")["publications"][0]
+    asset(workspace, "one", "producer: {ports: {extra: new release}}\n")
+    original = release.write_json
+
+    def interrupt(path, data):
+        if path.name == "current.json":
+            raise OSError("interrupted while writing pointer")
+        original(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(release, "write_json", interrupt)
+        invoke(workspace, "build", "one", exit_code=4)
+    published = read_lockfile(workspace)["published"]["revision"]
+    assert published != first["revision"]
+    pointer = workspace / "pipeline/build/one/current.json"
+    assert json.loads(pointer.read_text())["revision"] == first["revision"]
+    restored = invoke(workspace, "restore", "one")["publications"][0]
+    assert restored["revision"] == published
+    assert json.loads(pointer.read_text())["revision"] == published

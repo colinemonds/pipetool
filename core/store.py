@@ -1,6 +1,7 @@
 """Canonical fingerprints, immutable local objects, and a derived SQLite lookup."""
 
 from contextlib import contextmanager, closing
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -24,6 +25,10 @@ class ArtifactError(ValueError):
 
 class RestoreRequired(ArtifactError):
     """A persistent result must be restored before it can be used."""
+
+
+class BlockedError(ValueError):
+    """Work needs an operator decision or a prerequisite."""
 
 
 def canonical(value) -> bytes:
@@ -89,6 +94,21 @@ class Output(Model):
     @property
     def integrity(self) -> tuple[str, int]:
         return self.sha256, self.size
+
+
+@dataclass(frozen=True)
+class File:
+    path: Path
+    digest: str
+    size: int
+
+    @classmethod
+    def read(cls, path: Path):
+        digest, size = hash_file(path)
+        return cls(path, digest, size)
+
+    def output(self, filename: str) -> Output:
+        return Output(filename=filename, sha256=self.digest, size=self.size)
 
 
 class Origin(Model):
@@ -171,8 +191,8 @@ class Store:
         root = self.paths.data_root if persistent else self.paths.cache_root
         return confined(root, f"artifacts/{digest[:2]}/{digest}")
 
-    def output_path(self, output: Output) -> Path:
-        for persistent in (True, False):
+    def output_path(self, output: Output, *, persistent_only: bool = False) -> Path:
+        for persistent in (True,) if persistent_only else (True, False):
             path = self.object_path(output.sha256, persistent=persistent)
             try:
                 integrity = hash_file(path)
@@ -207,7 +227,7 @@ class Store:
                 identifier(port)
                 relative_parts(output.filename)
                 try:
-                    self.output_path(output)
+                    self.output_path(output, persistent_only=persistent)
                 except FileNotFoundError as error:
                     if persistent:
                         raise RestoreRequired(f"{path}: restore persistent artifact {output.sha256}") from error
@@ -243,7 +263,29 @@ class Store:
             results[result.result_id] = result
         return sorted(results.values(), key=lambda result: (result.created_at, result.result_id))
 
-    def record(self, key: Key, descriptor: Descriptor, staged: dict[str, Path]) -> tuple[Path, Result]:
+    def get(self, fp: str, result_id: str) -> tuple[Path, Result] | None:
+        try:
+            valid_id = str(UUID(result_id)) == result_id
+        except (ValueError, AttributeError, TypeError):
+            valid_id = False
+        if (
+            not valid_id or not isinstance(fp, str) or len(fp) != 64
+            or any(char not in "0123456789abcdef" for char in fp)
+        ):
+            raise ConfigError("invalid result UUID or fingerprint in asset lock")
+        relative = f"{fp[:2]}/{fp}/{result_id}.json"
+        for root in (self.persistent_records, self.local_records):
+            path = confined(root.parent, f"{root.name}/{relative}")
+            try:
+                return path, self.verify(path)
+            except FileNotFoundError:
+                continue
+        return None
+
+    def record(
+        self, key: Key, descriptor: Descriptor, staged: dict[str, Path], *,
+        kind: str = "deterministic", persistent: bool = False,
+    ) -> tuple[Path, Result]:
         fp = fingerprint(descriptor.model_dump())
         outputs = {
             port: Output(filename=descriptor.outputs[port], sha256=digest, size=size)
@@ -252,19 +294,44 @@ class Store:
         }
         for port, output in outputs.items():
             try:
-                self.output_path(output)
+                self.output_path(output, persistent_only=persistent)
             except FileNotFoundError:
-                verified_copy(staged[port], self.object_path(output.sha256), output.integrity)
+                verified_copy(
+                    staged[port], self.object_path(output.sha256, persistent=persistent),
+                    output.integrity,
+                )
         result = Result(
             version=1, result_id=str(uuid4()), fingerprint=fp, descriptor=descriptor,
-            created_at=datetime.now(timezone.utc).isoformat(), kind="deterministic",
+            created_at=datetime.now(timezone.utc).isoformat(), kind=kind,
             origin=Origin(asset=key.asset, step=key.step), outputs=outputs,
         )
-        path = confined(
-            self.paths.cache_root, f"artifacts/records/{fp[:2]}/{fp}/{result.result_id}.json"
-        )
+        path = self.manifest_path(result, persistent=persistent)
         write_json(path, result.model_dump(exclude_none=True))
         return path, result
+
+    def manifest_path(self, result: Result, *, persistent: bool) -> Path:
+        fp = result.fingerprint
+        root = self.paths.data_root if persistent else self.paths.cache_root
+        label = "records" if persistent else "artifacts/records"
+        return confined(root, f"{label}/{fp[:2]}/{fp}/{result.result_id}.json")
+
+    def persist_file(self, source: Path, output: Output) -> Path:
+        path = self.object_path(output.sha256, persistent=True)
+        try:
+            return self.output_path(output, persistent_only=True)
+        except FileNotFoundError:
+            verified_copy(source, path, output.integrity)
+            return path
+
+    def persist_result(self, result: Result) -> None:
+        for output in result.outputs.values():
+            self.persist_file(self.output_path(output), output)
+        path = self.manifest_path(result, persistent=True)
+        if path.exists():
+            if self.verify(path) != result:
+                raise ArtifactError(f"{path}: conflicting persistent result")
+        else:
+            write_json(path, result.model_dump(exclude_none=True))
 
     @staticmethod
     def connect(path: Path) -> sqlite3.Connection:
@@ -331,7 +398,7 @@ class Store:
 
     def rebuild(self) -> tuple[int, list[str]]:
         issues = []
-        count = 0
+        ids = set()
         with atomic_file(self.paths.database) as temporary:
             with closing(self.connect(temporary)) as connection, connection:
                 connection.executescript(SCHEMA)
@@ -342,7 +409,7 @@ class Store:
                     except (ArtifactError, ConfigError, OSError) as error:
                         issues.append(f"{path}: {error}")
                     else:
-                        count += 1
+                        ids.add(result.result_id)
                 for path in sorted(self.paths.assets_root.rglob("asset.lock.json")):
                     try:
                         asset = asset_id(path.parent.relative_to(self.paths.assets_root).as_posix())
@@ -350,7 +417,7 @@ class Store:
                         self.index_selections(connection, path, asset)
                     except (ArtifactError, ConfigError, OSError) as error:
                         issues.append(f"{path}: {error}")
-        return count, issues
+        return len(ids), issues
 
     def ensure_index(self) -> None:
         path = self.paths.database

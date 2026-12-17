@@ -8,27 +8,18 @@ from tempfile import TemporaryDirectory
 
 from pydantic import ValidationError
 
+from core import checks
 from core.config import ConfigError, Graph, Key, Node, OutputRef, confined
+from core.overrides import Overrides, candidate_entry, files_for_result, output_hashes
+from core.state import apply_updates, lock_path, pending_candidates, prepare_updates, read_lock, review_decision
 from core.store import (
-    ArtifactError, Descriptor, Output, RestoreRequired, Result, Store,
+    ArtifactError, BlockedError, Descriptor, File, Output, RestoreRequired, Result, Store,
     fingerprint, hash_file, read_json, verified_copy, write_json,
 )
 from processors import local
 
 READY = {"source", "alias", "current", "reuse", "restore", "built"}
 ISSUE_CODES = {"failed": 4, "invalid": 2, "blocked": 3}
-
-
-@dataclass(frozen=True)
-class File:
-    path: Path
-    digest: str
-    size: int
-
-    @classmethod
-    def read(cls, path: Path):
-        digest, size = hash_file(path)
-        return cls(path, digest, size)
 
 
 @dataclass
@@ -38,6 +29,10 @@ class Action:
     inputs: dict[str, dict] = field(default_factory=dict)
     outputs: dict[str, File] = field(default_factory=dict)
     fp: str | None = None
+    result: Result | None = None
+    input_files: dict[str, File] = field(default_factory=dict)
+    receipts: list[dict] = field(default_factory=list)
+    candidates: list[str] = field(default_factory=list)
 
     def report(self, node: Node) -> dict:
         return {
@@ -46,11 +41,20 @@ class Action:
             "fingerprint": self.fp, "input_changes": self.inputs,
             "outputs": {port: output.digest for port, output in self.outputs.items()},
             "approval": node.approval,
+            "candidate": self.result.result_id if self.result else None,
+            "pending": self.candidates,
+            "checks": self.receipts,
         }
 
 
-def lock_path(node: Node) -> Path:
-    return confined(node.directory, "asset.lock.json")
+@dataclass
+class Prepared:
+    descriptor: Descriptor
+    fingerprint: str
+    inputs: dict[str, File]
+    changes: dict[str, dict]
+    lock: dict
+    selected: dict
 
 
 def generated_path(node: Node, relative: str) -> Path:
@@ -62,26 +66,11 @@ def generated_path(node: Node, relative: str) -> Path:
     return path
 
 
-def read_lock(node: Node) -> dict:
-    path = lock_path(node)
-    try:
-        data = read_json(path)
-    except FileNotFoundError:
-        return {"version": 1, "asset": node.key.asset, "steps": {}, "decisions": []}
-    if (
-        not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1
-        or data.get("asset") != node.key.asset or not isinstance(data.get("steps"), dict)
-        or not isinstance(data.get("decisions", []), list)
-        or any(not isinstance(step, dict) for step in data["steps"].values())
-    ):
-        raise ConfigError(f"{path}: invalid version 1 asset lock")
-    return data
-
-
 class Runner:
     def __init__(self, graph: Graph):
         self.graph = graph
         self.store = Store(graph.paths)
+        self.overrides = Overrides(self.store)
         self.actions: dict[Key, Action] = {}
 
     @cached_property
@@ -104,7 +93,7 @@ class Runner:
                         action = self.visit(node, connection=connection)
                         if action.action in {"built", "current", "reuse", "restore"}:
                             self.store.index_selections(connection, lock_path(node), key.asset)
-            except RestoreRequired as error:
+            except (BlockedError, RestoreRequired) as error:
                 action = Action("blocked", str(error))
             except (ConfigError, ValidationError) as error:
                 action = Action("invalid", str(error))
@@ -112,26 +101,24 @@ class Runner:
                 action = Action("failed", str(error))
             self.actions[key] = action
 
-    def visit(
-        self, node: Node, *, connection: sqlite3.Connection | None = None,
-        validate: bool = False,
-    ) -> Action:
+    def resume(self, node: Node) -> None:
         journal = self.journal_path(node)
         if journal.exists():
-            if connection is None:
-                return Action("blocked", "an interrupted materialization needs a build to resume")
             self.materialize(node, journal)
+        self.overrides.resume(node)
+
+    def prepare(self, node: Node) -> Prepared | Action:
+        if self.journal_path(node).exists() or self.overrides.journal(node).exists():
+            return Action("blocked", "an interrupted operation needs a build to resume")
         settings = self.graph.resolve(node)
         processor = local.PROCESSORS.get(node.processor)
-        if node.processor == "fixture.write" and settings["ports"].keys() - node.outputs.keys():
-            raise ConfigError("fixture.write settings name an undeclared output")
-        manual = confined(node.directory, f"{node.key.step}/manual")
-        if manual.exists() and (not manual.is_dir() or any(manual.iterdir())):
-            return Action("blocked", "human overrides require reconciliation support")
+        if settings.get("ports") and node.processor in {"fixture.write", "fixture.generate"}:
+            if settings["ports"].keys() - node.outputs.keys():
+                raise ConfigError(f"{node.processor} settings name an undeclared output")
         lock = read_lock(node)
         selected = lock["steps"].get(node.key.step, {})
-        if node.processor == "alias" and selected:
-            return Action("blocked", "the optional alias still has a selected result")
+        if node.processor in ("source", "alias") and self.overrides.metadata(node).base:
+            return Action("blocked", "the file source or alias has a recorded working copy")
         inputs = {}
         waiting = []
         unavailable = []
@@ -154,63 +141,189 @@ class Runner:
             return Action("blocked", "unavailable prerequisites: " + ", ".join(unavailable), changes)
         if waiting:
             return Action("conditional", "waiting for output bytes or checks: " + ", ".join(waiting), changes)
-        checks = set(node.checks) - {"file_nonempty"}
-        if checks:
-            return Action("blocked", "unavailable checks: " + ", ".join(sorted(checks)), changes)
+        unavailable_checks = set(node.checks) - checks.AVAILABLE
+        if unavailable_checks:
+            return Action(
+                "blocked", "unavailable checks: " + ", ".join(sorted(unavailable_checks)), changes
+            )
         if node.processor in ("source", "alias"):
             outputs = {"main": inputs["main"]}
-            self.check_outputs(node, outputs)
-            return Action(node.processor, "using input bytes directly", changes, outputs)
+            reports = checks.receipts(node.checks, inputs, outputs)
+            checks.require_pass(reports)
+            return Action(
+                node.processor, "using input bytes directly", changes, outputs,
+                input_files=inputs, receipts=reports,
+            )
         if processor.run is None:
             return Action("blocked", f"processor {node.processor} is unavailable", changes)
-        if node.approval == "manual" or selected.get("status") == "approved":
-            return Action("blocked", "this step requires review support", changes)
-        if lock.get("pending") or any(
-            isinstance(decision, dict) and decision.get("step") == node.key.step
-            for decision in lock.get("decisions", [])
-        ):
-            return Action("blocked", "this step has review state", changes)
         descriptor = Descriptor(
             version=1, processor=node.processor, revision=processor.revision, settings=settings,
             inputs={port: item.digest for port, item in inputs.items()}, outputs=node.outputs,
             dependencies={"processor_script": self.script_hash},
         )
         fp = fingerprint(descriptor.model_dump())
+        return Prepared(descriptor, fp, inputs, changes, lock, selected)
+
+    def visit(
+        self, node: Node, *, connection: sqlite3.Connection | None = None,
+        validate: bool = False,
+    ) -> Action:
+        if connection is not None:
+            self.resume(node)
+        prepared = self.prepare(node)
+        if isinstance(prepared, Action):
+            return prepared
+        fp, selected = prepared.fingerprint, prepared.selected
         missing = self.generated_missing(node, selected)
-        results = self.store.find(fp, connection)
-        if any(result.kind != "deterministic" for result in results):
-            return Action("blocked", "matching results require review support", changes, fp=fp)
-        if len({tuple(sorted((port, output.sha256) for port, output in result.outputs.items()))
-                for result in results}) > 1:
-            raise ArtifactError("multiple results disagree for this deterministic fingerprint")
-        matching = next((result for result in results if result.result_id == selected.get("candidate")), None)
+        generative = local.PROCESSORS[node.processor].generative
+        decisions = {
+            entry["candidate"]: entry for entry in prepared.lock.get("decisions", [])
+            if entry.get("step") == node.key.step and entry.get("fingerprint") == fp
+            and not entry.get("purpose")
+        }
+        pending = [
+            entry for entry in pending_candidates(prepared.lock, node.key.step)
+            if entry.get("fingerprint") == fp and not entry.get("purpose")
+        ]
+        stored = (
+            self.store.get(fp, selected["candidate"]) if selected.get("fingerprint") == fp else None
+        )
+        matching = stored[1] if stored else None
+        if matching is not None and decisions.get(matching.result_id, {}).get("decision") == "rejected":
+            raise ArtifactError("the active selection has been rejected")
         if validate:
             if selected.get("fingerprint") != fp:
-                return Action("blocked", "no current selection to validate", changes, fp=fp)
+                return Action("blocked", "no current selection to validate", prepared.changes, fp=fp)
             if matching is None or missing:
                 raise ArtifactError("selected result or materialized output is missing")
-        result = matching or (results[-1] if results else None)
-        if result is not None:
-            outputs = self.result_files(result)
-            self.check_outputs(node, outputs)
-            if selected.get("fingerprint") == fp:
-                self.check_reproducibility(selected, outputs, node.outputs)
-            if matching and not missing and selected.get("fingerprint") == fp:
-                return Action("current", "selected result verified", changes, outputs, fp)
-            action = "restore" if matching else "reuse"
+        if matching is not None:
             if connection is not None:
-                self.select(node, inputs, result, outputs)
-            return Action(action, "verified matching result", changes, outputs, fp)
+                self.store.index_result(connection, stored[0], matching)
+            self.check_reproducibility(selected, files_for_result(self.store, matching), node.outputs)
+            action = "restore" if missing else "current"
+            return self.accepted(
+                node, prepared, matching, action, "selected result verified",
+                select=missing and connection is not None, status=selected["status"],
+                candidates=[entry["candidate"] for entry in pending],
+            )
+        for entry in reversed(tuple(decisions.values())):
+            if entry.get("decision") != "approved":
+                continue
+            approved = self.store.get(fp, entry["candidate"])
+            if approved is None:
+                raise RestoreRequired(f"restore approved candidate {entry['candidate']}")
+            path, result = approved
+            if output_hashes(result) != entry["outputs"]:
+                raise ArtifactError("historically approved candidate bytes changed")
+            if connection is not None:
+                self.store.index_result(connection, path, result)
+            return self.accepted(
+                node, prepared, result, "reuse", "verified previously approved result",
+                select=connection is not None,
+                status="approved" if entry["policy"] == "manual" else "complete",
+            )
+        eligible = [
+            result for result in self.store.find(fp, connection)
+            if result.kind == ("generative" if generative else "deterministic")
+            and (not generative or (result.origin.asset, result.origin.step) == (node.key.asset, node.key.step))
+        ]
+        if not generative and len({tuple(sorted(output_hashes(result).items())) for result in eligible}) > 1:
+            raise ArtifactError("multiple results disagree for this deterministic fingerprint")
+        by_id = {result.result_id: result for result in eligible}
+        unreviewed = [
+            result for result in eligible if result.result_id not in decisions
+            and all(result.result_id != entry["candidate"] for entry in pending)
+        ]
+        if pending:
+            reports = [
+                report for entry in pending if entry.get("candidate") in by_id
+                for report in checks.receipts(
+                    node.checks, prepared.inputs, files_for_result(self.store, by_id[entry["candidate"]])
+                )
+            ]
+            failed = any(not report["passed"] for report in reports)
+            return Action(
+                "failed" if failed else "blocked",
+                "pending candidate failed checks" if failed else "candidate awaiting review",
+                prepared.changes, fp=fp, receipts=reports,
+                candidates=[entry["candidate"] for entry in pending],
+            )
+        if unreviewed:
+            result = unreviewed[-1]
+            if node.approval == "automatic":
+                if selected.get("fingerprint") == fp and not generative:
+                    self.check_reproducibility(selected, files_for_result(self.store, result), node.outputs)
+                return self.accepted(
+                    node, prepared, result, "reuse", "verified matching result",
+                    select=connection is not None,
+                )
+            if connection is not None:
+                return self.queue_candidate(node, prepared, result)
+            return Action("blocked", "a matching result needs approval", prepared.changes, fp=fp)
+        if any(entry.get("decision") == "rejected" for entry in decisions.values()):
+            return Action(
+                "blocked", "matching candidates were rejected; use regenerate for a new candidate",
+                prepared.changes, fp=fp,
+            )
         reason = "no matching result" if not selected else (
             "selected result is missing from local storage" if selected.get("fingerprint") == fp
             else "resolved inputs or processor contract changed"
         )
         if connection is None:
-            return Action("build", reason, changes, fp=fp)
-        result = self.execute(node, descriptor, inputs, selected, connection)
-        outputs = self.result_files(result)
-        self.select(node, inputs, result, outputs)
-        return Action("built", reason, changes, outputs, fp)
+            return Action("build", reason, prepared.changes, fp=fp)
+        result = self.execute(node, prepared, connection, persistent=node.approval == "manual")
+        if node.approval == "manual":
+            return self.queue_candidate(node, prepared, result)
+        return self.accepted(node, prepared, result, "built", reason, select=True)
+
+    def accepted(
+        self, node: Node, prepared: Prepared, result: Result, action: str, reason: str,
+        *, select: bool = False, status: str = "complete", candidates: list[str] | None = None,
+    ) -> Action:
+        generated = files_for_result(self.store, result)
+        generated_reports = checks.receipts(node.checks, prepared.inputs, generated)
+        checks.require_pass(generated_reports)
+        outputs, conflicts = self.overrides.scan(node, result.descriptor.outputs, generated)
+        if select:
+            if conflicts:
+                self.store.persist_result(result)
+                for conflict in conflicts:
+                    edit = conflict["edit"]
+                    self.store.persist_file(edit.path, edit.output(conflict["file"]))
+            updates = {}
+            if result.kind == "generative" and not any(
+                item.get("candidate") == result.result_id and item.get("step") == node.key.step
+                for item in prepared.lock.get("decisions", [])
+            ):
+                decision = review_decision(candidate_entry(node, result, generated_reports),
+                                           "approved", policy="automatic")
+                updates["decisions"] = prepared.lock.get("decisions", []) + [decision]
+            self.select(node, prepared.inputs, result, generated, status=status, **updates)
+        if conflicts:
+            names = ", ".join(conflict["file"] for conflict in conflicts)
+            return Action("blocked", f"manual base conflict: {names}", prepared.changes, fp=result.fingerprint)
+        reports = checks.receipts(node.checks, prepared.inputs, outputs)
+        checks.require_pass(reports)
+        return Action(
+            action, reason, prepared.changes, outputs, result.fingerprint, result, prepared.inputs,
+            reports, candidates or [],
+        )
+
+    def queue_candidate(
+        self, node: Node, prepared: Prepared, result: Result, *, forced: bool = False,
+    ) -> Action:
+        self.store.persist_result(result)
+        reports = checks.receipts(node.checks, prepared.inputs, files_for_result(self.store, result))
+        lock = read_lock(node)
+        lock.setdefault("pending", []).append(candidate_entry(node, result, reports, forced=forced))
+        write_json(lock_path(node), lock)
+        failed = any(not report["passed"] for report in reports)
+        return Action(
+            "failed" if failed else "blocked",
+            "candidate failed checks" if failed else "candidate awaiting review",
+            prepared.changes, fp=result.fingerprint, result=result, receipts=reports,
+            candidates=[result.result_id],
+        )
 
     @staticmethod
     def input_changes(selected: dict, inputs: dict[str, File], declared: dict) -> dict[str, dict]:
@@ -262,29 +375,18 @@ class Runner:
         if selected["outputs"] != expected:
             raise ArtifactError("output hashes differ for the same deterministic fingerprint")
 
-    @staticmethod
-    def check_outputs(node: Node, outputs: dict[str, File]) -> None:
-        if "file_nonempty" in node.checks:
-            for port, output in outputs.items():
-                if output.size == 0:
-                    raise ArtifactError(f"file_nonempty: output {port} is empty")
-
-    def result_files(self, result: Result) -> dict[str, File]:
-        return {
-            port: File(self.store.output_path(output), output.sha256, output.size)
-            for port, output in result.outputs.items()
-        }
-
     def execute(
-        self, node: Node, descriptor: Descriptor, inputs: dict[str, File], selected: dict,
-        connection: sqlite3.Connection,
+        self, node: Node, prepared: Prepared, connection: sqlite3.Connection, *,
+        persistent: bool = False,
     ) -> Result:
+        processor = local.PROCESSORS[node.processor]
+        descriptor = prepared.descriptor
         scratch = confined(self.graph.paths.cache_root, "tmp")
         scratch.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=scratch) as temporary:
             directory = Path(temporary)
             staged_inputs = {}
-            for port, item in inputs.items():
+            for port, item in prepared.inputs.items():
                 staged = directory / "inputs" / port
                 verified_copy(item.path, staged, (item.digest, item.size))
                 staged_inputs[port] = staged
@@ -293,17 +395,26 @@ class Runner:
             }
             for path in staged_outputs.values():
                 path.parent.mkdir(parents=True, exist_ok=True)
-            local.PROCESSORS[node.processor].run(staged_inputs, descriptor.settings, staged_outputs)
+            processor.run(staged_inputs, descriptor.settings, staged_outputs)
             outputs = {port: File.read(path) for port, path in staged_outputs.items()}
-            self.check_outputs(node, outputs)
-            if selected.get("fingerprint") == fingerprint(descriptor.model_dump()):
-                self.check_reproducibility(selected, outputs, node.outputs)
-            manifest, result = self.store.record(node.key, descriptor, staged_outputs)
+            if not processor.generative:
+                previous = self.store.find(prepared.fingerprint)
+                hashes = {f"generated/{node.outputs[port]}": item.digest for port, item in outputs.items()}
+                if any(output_hashes(result) != hashes for result in previous if result.kind == "deterministic"):
+                    raise ArtifactError("multiple results disagree for this deterministic fingerprint")
+                if prepared.selected.get("fingerprint") == prepared.fingerprint:
+                    self.check_reproducibility(prepared.selected, outputs, node.outputs)
+            manifest, result = self.store.record(
+                node.key, descriptor, staged_outputs,
+                kind="generative" if processor.generative else "deterministic",
+                persistent=persistent or processor.generative,
+            )
             self.store.index_result(connection, manifest, result)
             return result
 
     def select(
         self, node: Node, inputs: dict[str, File], result: Result, outputs: dict[str, File],
+        *, status: str = "complete", **updates,
     ) -> None:
         for item in inputs.values():
             if hash_file(item.path) != (item.digest, item.size):
@@ -319,12 +430,13 @@ class Runner:
             "input_roles": {port: item.digest for port, item in inputs.items()},
             "generator": result.descriptor.processor,
             "outputs": {relative: item.digest for relative, item in paths.items()},
-            "status": "complete", "candidate": result.result_id,
+            "status": status, "candidate": result.result_id,
         }
         journal = self.journal_path(node)
         write_json(journal, {
             "version": 1, "before": lock["steps"].get(node.key.step), "after": selection,
             "sizes": {relative: item.size for relative, item in paths.items()},
+            "updates": prepare_updates(lock, **updates),
         })
         self.materialize(node, journal)
 
@@ -339,6 +451,7 @@ class Runner:
         before, after = data["before"], data["after"]
         if data.get("version") != 1 or lock["steps"].get(node.key.step) not in (before, after):
             raise ArtifactError(f"{journal}: selection changed since materialization began")
+        apply_updates(lock, data.get("updates", {}), journal)
         previous = {
             generated_path(node, relative): digest
             for relative, digest in (before.get("outputs", {}) if before else {}).items()

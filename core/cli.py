@@ -8,11 +8,18 @@ from pathlib import Path
 import sqlite3
 
 import portalocker
+from pydantic import ValidationError
 
-from core.build import ISSUE_CODES, Runner
+from core.build import ISSUE_CODES, READY, Runner
 from core.config import ConfigError, Graph, confined, load_graph
 from core.paths import WorkspacePaths
-from core.store import Store
+from core.release import Releases
+from core.review import Review
+from core.store import ArtifactError, BlockedError, RestoreRequired, Store
+
+
+REVIEW_COMMANDS = {"regenerate", "review", "approve", "reject", "edit", "conflicts", "resolve", "revert"}
+WRITE_COMMANDS = (REVIEW_COMMANDS - {"review", "conflicts"}) | {"build", "cache", "restore"}
 
 
 @dataclass(frozen=True)
@@ -22,6 +29,13 @@ class Request:
     json: bool
     dot: bool
     cache_command: str | None
+    step: str | None
+    candidate: str | None
+    filename: str | None
+    strategy: str | None
+    instructions: str
+    reason: str | None
+    revision: str | None
 
 
 class Parser(argparse.ArgumentParser):
@@ -39,8 +53,17 @@ def parse(argv: list[str]) -> Request:
         ("explain", "show the reasons and input changes for an asset"),
         ("dependents", "list downstream assets"),
         ("graph", "show the dependency graph"),
-        ("build", "build local deterministic results"),
+        ("build", "build local results and publish passing asset snapshots"),
         ("validate", "check existing effective results"),
+        ("regenerate", "generate one fresh candidate for review"),
+        ("review", "inspect pending candidates and their checks"),
+        ("approve", "accept one reviewed candidate"),
+        ("reject", "reject one reviewed candidate"),
+        ("edit", "materialize working copies for human edits"),
+        ("conflicts", "inspect working copies with changed bases"),
+        ("resolve", "reconcile a working copy with its new base"),
+        ("revert", "remove a working copy's active override"),
+        ("restore", "materialize an accepted release from versioned artifacts"),
         ("cache", "manage the derived index"),
     ):
         command = commands.add_parser(name, help=help_text)
@@ -51,18 +74,45 @@ def parse(argv: list[str]) -> Request:
             rebuild.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         elif name in ("explain", "dependents"):
             command.add_argument("targets", nargs=1, metavar="ID")
+        elif name in REVIEW_COMMANDS:
+            optional = name in ("review", "conflicts")
+            command.add_argument("target", nargs="?" if optional else None, metavar="ID")
+            command.add_argument("--step", required=not optional)
+            if name in ("review", "approve", "reject"):
+                command.add_argument("--candidate", required=name != "review")
+            if name in ("approve", "reject"):
+                command.add_argument("--reason")
+            if name in ("edit", "resolve", "revert"):
+                command.add_argument("--file", dest="filename")
+            if name == "resolve":
+                strategies = command.add_mutually_exclusive_group(required=True)
+                for strategy in ("discard", "keep", "replace", "reapply"):
+                    strategies.add_argument(f"--{strategy}", action="store_const", const=strategy, dest="strategy")
+                command.add_argument("--instructions", default="")
         else:
             command.add_argument("targets", nargs="*", metavar="ID")
         if name == "graph":
             command.add_argument("--dot", action="store_true")
-        if name == "build":
+        if name in ("build", "regenerate", "restore"):
             command.add_argument("--offline", action="store_true", help="run local steps only")
+        if name == "restore":
+            command.add_argument("--revision", help="materialize a specific retained revision")
     args = parser.parse_args(argv)
     if getattr(args, "dot", False) and args.json:
         raise ConfigError("--json and --dot are mutually exclusive")
+    targets = tuple(getattr(args, "targets", ()))
+    if getattr(args, "target", None):
+        targets = (args.target,)
+    if getattr(args, "revision", None) is not None and len(targets) != 1:
+        raise ConfigError("--revision requires exactly one asset ID")
+    if getattr(args, "candidate", None) == "":
+        raise ConfigError("--candidate requires a candidate ID or unique prefix")
     return Request(
-        args.command, tuple(getattr(args, "targets", ())), args.json,
+        args.command, targets, args.json,
         getattr(args, "dot", False), getattr(args, "cache_command", None),
+        getattr(args, "step", None), getattr(args, "candidate", None),
+        getattr(args, "filename", None), getattr(args, "strategy", None),
+        getattr(args, "instructions", ""), getattr(args, "reason", None), getattr(args, "revision", None),
     )
 
 
@@ -83,7 +133,109 @@ def workspace_lock(paths: WorkspacePaths):
     return portalocker.Lock(confined(paths.cache_root, "workspace.lock"), mode="a", timeout=10)
 
 
+def run_review(request: Request, graph: Graph, report: dict) -> int:
+    asset = request.targets[0] if request.targets else None
+    review = Review(Runner(graph))
+    command = request.command
+    if command in ("review", "approve", "reject"):
+        candidates = review.candidates(asset, request.step, request.candidate)
+        if command == "review":
+            report["candidates"] = []
+            for node, entry in candidates:
+                try:
+                    report["candidates"].append(review.report(node, entry))
+                except (ArtifactError, BlockedError, OSError) as error:
+                    report["issues"].append(issue(node.key.asset, error))
+            return issue_exit(report)
+        node, entry = candidates[0]
+        decision = "approved" if command == "approve" else "rejected"
+        report["decision"] = {"asset": node.key.asset, **review.decide(node, entry, decision, request.reason)}
+    elif command == "conflicts":
+        report["conflicts"] = review.conflicts(asset, request.step)
+    else:
+        node = review.node(asset, request.step)
+        if command == "regenerate":
+            candidate, failed = review.regenerate(node)
+            report["candidates"] = [candidate]
+            return 4 if failed else 0
+        if command == "edit":
+            report["working_copies"] = review.edit(node, request.filename)
+        else:
+            strategy = request.strategy if command == "resolve" else "revert"
+            result = review.resolve(node, strategy, request.filename, request.instructions)
+            if "candidate" in result:
+                report["candidates"] = [result["candidate"]]
+                return 4 if any(not check["passed"] for check in result["candidate"]["checks"]) else 0
+            if "reverted" in result:
+                report["reverted"] = result["reverted"]
+            else:
+                report["resolution"] = result
+    return 0
+
+
+def issue(asset: str, error: Exception) -> dict:
+    kind = (
+        "blocked" if isinstance(error, (BlockedError, RestoreRequired))
+        else "invalid" if isinstance(error, (ConfigError, ValidationError))
+        else "failed"
+    )
+    return {"asset": asset, "kind": kind, "message": str(error)}
+
+
+def issue_exit(report: dict, *, execution: bool = True) -> int:
+    kinds = {item["kind"] for item in report["issues"]}
+    if execution and "failed" in kinds:
+        return 4
+    if "invalid" in kinds:
+        return 2
+    return 3 if execution and "blocked" in kinds else 0
+
+
+def publish(runner: Runner, targets: tuple[str, ...], report: dict) -> None:
+    releases = Releases(runner.graph.paths)
+    graph = runner.graph
+    ready = tuple(asset for asset in targets if all(
+        runner.actions[key].action in READY for key in graph.scope((asset,))
+    ))
+    verified = None
+    if ready:
+        try:
+            verified = Runner(load_graph(graph.paths))
+            verified.process(verified.graph.scope(ready), validate=True)
+        except (ConfigError, KeyError) as error:
+            report["issues"].append(issue("", BlockedError(f"workspace changed during build: {error}")))
+            verified = None
+    publications = []
+    for asset in targets:
+        try:
+            if verified is not None and asset in ready:
+                old_scope = graph.scope((asset,))
+                new_scope = verified.graph.scope((asset,))
+                unchanged = old_scope == new_scope and all(
+                    verified.actions[key].action in READY
+                    and runner.actions[key].outputs == verified.actions[key].outputs
+                    and runner.actions[key].receipts == verified.actions[key].receipts
+                    and runner.actions[key].fp == verified.actions[key].fp
+                    for key in new_scope
+                )
+                if not unchanged:
+                    raise BlockedError(f"{asset}: build snapshot changed before publication")
+                publications.append(releases.publish(verified, asset))
+                continue
+        except (ArtifactError, BlockedError, ConfigError, OSError, ValidationError) as error:
+            report["issues"].append(issue(asset, error))
+        try:
+            previous = releases.restore(asset, optional=True)
+            if previous is not None:
+                publications.append(previous | {"previous": True})
+        except (ArtifactError, BlockedError, ConfigError, OSError, ValidationError) as error:
+            report["issues"].append(issue(asset, error))
+    report["publications"] = publications
+
+
 def run_graph(request: Request, graph: Graph, report: dict) -> int:
+    if request.command in REVIEW_COMMANDS:
+        return run_review(request, graph, report)
     targets = request.targets or tuple(sorted(graph.targets))
     unknown = set(targets) - graph.targets.keys()
     if unknown:
@@ -129,26 +281,43 @@ def run_graph(request: Request, graph: Graph, report: dict) -> int:
             key.asset for key in downstream if key.asset not in targets
             and runner.actions[key].action not in ("current", "source", "alias")
         })
-    actions = {item["action"] for item in report["actions"]}
-    if "failed" in actions and command in ("build", "validate"):
-        return 4
-    if "invalid" in actions:
-        return 2
-    if "blocked" in actions and command in ("build", "validate"):
-        return 3
-    return 0
+    if command == "build":
+        publish(runner, tuple(report["targets"]), report)
+    elif command in ("status", "plan", "explain"):
+        releases = Releases(graph.paths)
+        report["publications"] = [
+            {"asset": asset, "revision": release["revision"]}
+            for asset in report["targets"] if (release := releases.metadata(asset))
+        ]
+    return issue_exit(report, execution=command in ("build", "validate"))
 
 
 def run(request: Request, paths: WorkspacePaths, report: dict) -> int:
     confined(paths.repo_root, "pipeline")
     confined(paths.repo_root, "pipetool/.cache")
-    write = request.command in ("build", "cache")
+    write = request.command in WRITE_COMMANDS
     with workspace_lock(paths) if write else nullcontext():
         if request.command == "cache":
             count, issues = Store(paths).rebuild()
             report["indexed_results"] = count
             report["issues"] = [{"kind": "failed", "message": issue} for issue in issues]
             return 4 if issues else 0
+        if request.command == "restore":
+            releases = Releases(paths)
+            targets = request.targets or tuple(sorted(
+                path.parent.relative_to(paths.assets_root).as_posix()
+                for path in paths.assets_root.rglob("asset.lock.json")
+            ))
+            report["targets"] = list(targets)
+            report["publications"] = []
+            for asset in targets:
+                try:
+                    restored = releases.restore(asset, request.revision, optional=not request.targets)
+                    if restored is not None:
+                        report["publications"].append(restored)
+                except (ArtifactError, BlockedError, ConfigError, OSError, ValidationError) as error:
+                    report["issues"].append(issue(asset, error))
+            return issue_exit(report)
         return run_graph(request, load_graph(paths), report)
 
 
@@ -179,8 +348,59 @@ def render(report: dict, *, as_json: bool, dot: bool = False) -> None:
         print(f"Indexed results: {report['indexed_results']}")
     for item in report["actions"]:
         print(f"{item['asset']}:{item['step']} {item['action']} ({item['reason']})")
+        if item["pending"]:
+            print(f"  Pending: {', '.join(item['pending'])}")
         for port, change in item["input_changes"].items():
             print(f"  {port}: {change['old'] or '(none)'} -> {change['new'] or '(none)'}")
+    for candidate in report.get("candidates", []):
+        print(f"{candidate['asset']}:{candidate['step']} {candidate['candidate']} ({candidate['kind']})")
+        origin = candidate["origin"]
+        print(f"  Origin: {origin['asset']}:{origin['step']} at {candidate['created_at']}")
+        print(f"  Processor: {candidate['descriptor']['processor']}")
+        print(f"  Selected: {candidate['selected'] or '(none)'}")
+        if candidate["stale"]:
+            print(f"  Stale: {candidate['stale']}")
+        if candidate["comparison_issue"]:
+            print(f"  Selected comparison unavailable: {candidate['comparison_issue']}")
+        for port, change in candidate["input_changes"].items():
+            print(f"  Input {port}: {change['old'] or '(none)'} -> {change['new'] or '(none)'}")
+        latest_checks = candidate["current_checks"]
+        if latest_checks is not None and latest_checks != candidate["checks"]:
+            print("  Checks recomputed for the current recipe")
+        for check in candidate["checks"] if latest_checks is None else latest_checks:
+            print(f"  {check['validator']}: {'passed' if check['passed'] else 'failed'}")
+            for finding in check["findings"]:
+                print(f"    {finding['message']}")
+        for port, diff in candidate["differences"].items():
+            print(f"  {port}: {diff['old'] or '(none)'} -> {diff['new'] or '(none)'}")
+            if port in candidate["selected_paths"]:
+                print(f"    Selected path: {candidate['selected_paths'][port]}")
+            if port in candidate["candidate_paths"]:
+                print(f"    Candidate path: {candidate['candidate_paths'][port]}")
+            for line in diff["diff"]:
+                print(f"    {line}")
+    if "candidates" in report and not report["candidates"] and not report["issues"]:
+        print("No pending candidates.")
+    if decision := report.get("decision"):
+        print(f"{decision['asset']}:{decision['step']} {decision['candidate']} {decision['decision']}")
+    for path in report.get("working_copies", []):
+        print(path)
+    if resolution := report.get("resolution"):
+        print(f"{resolution['strategy']}: {resolution['conflict']['file']}")
+    for filename in report.get("reverted", []):
+        print(f"Reverted: {filename}")
+    for item in report.get("conflicts", []):
+        print(f"{item['asset']}:{item['step']} {item['file']}")
+        for name in ("old_base", "edit", "new_base"):
+            version = item[name]
+            print(f"  {name}: {version['path'] if version else '(removed output)'}")
+    if "conflicts" in report and not report["conflicts"]:
+        print("No manual base conflicts.")
+    for release in report.get("publications", []):
+        label = "Previous release" if release.get("previous") else "Published release"
+        print(f"{label} for {release['asset']}: {release['revision']}")
+        if "path" in release:
+            print(f"  {release['path']}")
     if report.get("downstream_stale"):
         print("Downstream work outside scope: " + ", ".join(report["downstream_stale"]))
     for issue in report["issues"]:
@@ -207,13 +427,16 @@ def main(repo_root: Path, argv: list[str] | None = None) -> int:
     report = report_for(command, request.targets)
     try:
         code = run(request, WorkspacePaths(repo_root=repo_root.resolve()), report)
-    except ConfigError as error:
+    except (ConfigError, ValidationError) as error:
         report["issues"].append({"kind": "invalid", "message": str(error)})
         code = 2
+    except (BlockedError, RestoreRequired) as error:
+        report["issues"].append({"kind": "blocked", "message": str(error)})
+        code = 3
     except portalocker.exceptions.LockException as error:
         report["issues"].append({"kind": "blocked", "message": f"workspace lock unavailable: {error}"})
         code = 3
-    except (OSError, sqlite3.Error) as error:
+    except (ArtifactError, OSError, sqlite3.Error) as error:
         report["issues"].append({"kind": "failed", "message": str(error)})
         code = 4
     finish(report, code)

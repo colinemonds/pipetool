@@ -1,9 +1,10 @@
-"""Deterministic fixture processors and identifiers for planned integrations."""
+"""Offline fixture processors and identifiers for planned integrations."""
 
 from dataclasses import dataclass
 from pathlib import Path
 import shutil
 from typing import Callable
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -34,6 +35,13 @@ def write_text(inputs: dict[str, Path], settings: dict, outputs: dict[str, Path]
         path.write_bytes(settings["ports"].get(port, settings["text"]).encode("utf-8"))
 
 
+def generate_variant(inputs: dict[str, Path], settings: dict, outputs: dict[str, Path]) -> None:
+    variant = uuid4().hex.encode("ascii")
+    for port, path in outputs.items():
+        text = settings["ports"].get(port, settings["text"])
+        path.write_bytes(text.encode("utf-8") + b"\n" + variant)
+
+
 @dataclass(frozen=True)
 class Processor:
     revision: str = "1"
@@ -46,6 +54,7 @@ class Processor:
 PROCESSORS = {
     "fixture.copy": Processor(settings=CopySettings, inputs=frozenset({"main"}), run=copy_input),
     "fixture.write": Processor(settings=WriteSettings, run=write_text),
+    "fixture.generate": Processor(settings=WriteSettings, run=generate_variant, generative=True),
     **{name: Processor(generative=True) for name in ("imagegen", "tripo", "tripo.rig", "astra")},
     **{name: Processor() for name in (
         "blender.cleanup", "blender.lod", "blender.collision", "blender.materials",
