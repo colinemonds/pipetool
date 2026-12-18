@@ -14,12 +14,13 @@ from processors.formats import valid_output
 
 
 ASTRA_MODEL = "gpt-6.3-astra"
+SOL_MODEL = "gpt-6.2-sol"
 
 
 class ImageSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    model: str = Field(default=ASTRA_MODEL, min_length=1)
+    model: str = Field(default=SOL_MODEL, min_length=1)
     prompt: str = ""
     style: str | None = None
 
@@ -93,7 +94,8 @@ class Codex:
                 "inside this job directory. For a .blend output save an uncompressed Blender file. "
                 f"Edit instructions: {json.dumps(settings['instructions'], ensure_ascii=False)}"
             )
-        args.append(prompt)
+        # Codex's --image accepts multiple values and would consume the prompt.
+        args.extend(["--", prompt])
         try:
             process = subprocess.Popen(
                 args, cwd=directory, env=self.env, stdout=subprocess.PIPE,

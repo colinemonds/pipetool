@@ -236,7 +236,7 @@ def test_downloaded_job_can_finish_recording_offline(tmp_path, cli, tripo_api, m
 
 
 @pytest.mark.parametrize("processor, suffix, raw, interrupted", [
-    ("imagegen", "png", None, False), ("astra", "glb", glb(), False),
+    ("imagegen", "png", png(), False), ("astra", "glb", glb(), False),
     ("astra", "glb", glb(), True),
 ])
 def test_codex_adapter_uses_explicit_home_and_tracks_session(
@@ -271,6 +271,11 @@ def test_codex_adapter_uses_explicit_home_and_tracks_session(
         source = directory / "inputs/main.glb"
         if processor == "astra":
             assert source.is_file()
+            assert args[args.index("--model") + 1] == "gpt-6.3-astra"
+        else:
+            assert args[args.index("--model") + 1] == "gpt-6.2-sol"
+            assert args[-4:-1] == ["--image", str(directory / "inputs/main.png"), "--"]
+            assert "Example concept" in args[-1]
         code = (
             "from pathlib import Path; import json;"
             "print(json.dumps({'type':'thread.started','thread_id':'session-1'}),flush=True);"
