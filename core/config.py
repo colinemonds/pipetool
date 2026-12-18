@@ -16,14 +16,17 @@ from ruamel.yaml.tokens import AliasToken, AnchorToken, TagToken
 from core.paths import WorkspacePaths
 from generators.codex import AstraSettings, ImageSettings
 from generators.studio_mcp import StudioSettings
+from generators.studio_operations import SCHEMAS as STUDIO_OPERATIONS
 from generators.tripo import TripoSettings
 from processors.local import PROCESSORS as LOCAL_PROCESSORS, Processor
 
-PROCESSORS = LOCAL_PROCESSORS | {"tripo.studio": Processor(generative=True)}
+PROCESSORS = LOCAL_PROCESSORS | {
+    name: Processor(generative=True) for name in ("tripo.studio", *STUDIO_OPERATIONS)
+}
 PROVIDER_SETTINGS = {
     "imagegen": ImageSettings, "astra": AstraSettings,
     "tripo": TripoSettings, "tripo.studio": StudioSettings,
-}
+} | STUDIO_OPERATIONS
 
 
 class ConfigError(ValueError):

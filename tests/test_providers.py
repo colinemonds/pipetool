@@ -2,6 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import io
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -20,7 +21,7 @@ from core.config import Key
 from core.jobs import Jobs
 from core.paths import WorkspacePaths
 from core.store import Store
-from generators import codex, studio_mcp, studio_transport, tripo
+from generators import codex, studio_mcp, studio_operations, studio_transport, tripo
 
 
 def png():
@@ -477,7 +478,8 @@ def test_studio_supersedes_an_unsubmitted_rest_request(tmp_path, cli, studio):
     assert jobs == {"tripo": "abandoned", "tripo_studio": "recorded"}
 
 
-def test_studio_oauth_discovers_registers_and_reuses_login(tmp_path, monkeypatch):
+@pytest.mark.parametrize("rotate", [False, True])
+def test_studio_oauth_discovers_registers_reuses_and_refreshes_login(tmp_path, monkeypatch, rotate):
     endpoint = studio_transport.ENDPOINT
     issuer = "https://oauth.tripo3d.ai"
     resource_metadata = "https://msapi.tripo3d.ai/.well-known/oauth-protected-resource/mcp"
@@ -488,7 +490,8 @@ def test_studio_oauth_discovers_registers_and_reuses_login(tmp_path, monkeypatch
     def handle(request):
         url = str(request.url)
         if url == endpoint:
-            if request.headers.get("Authorization") == "Bearer mock-studio-access":
+            expected_token = "refreshed-access" if len(exchanges) > 1 else "mock-studio-access"
+            if request.headers.get("Authorization") == f"Bearer {expected_token}":
                 return httpx.Response(200, json={})
             challenge = f'Bearer resource_metadata="{resource_metadata}"'
             return httpx.Response(401, headers={"WWW-Authenticate": challenge})
@@ -507,8 +510,16 @@ def test_studio_oauth_discovers_registers_and_reuses_login(tmp_path, monkeypatch
         if url == f"{issuer}/oauth2/token":
             exchanges.append(parse_qs(request.content.decode()))
             assert exchanges[-1]["resource"] == [endpoint]
+            if exchanges[-1]["grant_type"] == ["refresh_token"]:
+                assert exchanges[-1]["refresh_token"] == ["mock-refresh"]
+                credentials = {"access_token": "refreshed-access", "expires_in": 900}
+                if rotate:
+                    credentials["refresh_token"] = "rotated-refresh"
+                return httpx.Response(200, json=credentials)
             assert exchanges[-1]["code_verifier"]
-            return httpx.Response(200, json={"access_token": "mock-studio-access", "token_type": "Bearer"})
+            return httpx.Response(200, json={
+                "access_token": "mock-studio-access", "refresh_token": "mock-refresh", "expires_in": 900,
+            })
         pytest.fail(f"unexpected OAuth request {request.method} {request.url.host}")
 
     async def open_browser(self, url):
@@ -546,14 +557,21 @@ def test_studio_oauth_discovers_registers_and_reuses_login(tmp_path, monkeypatch
     monkeypatch.setattr(studio_transport.OAuthCallback, "open", open_browser)
     monkeypatch.setattr(studio_transport.OAuthCallback, "receive", callback)
 
-    async def connect_twice():
+    async def use_studio():
         async with studio_transport.connect(tmp_path, login=True):
             pass
         async with studio_transport.connect(tmp_path):
             pass
+        token_path = tmp_path / "tokens.json"
+        timestamp = token_path.stat().st_mtime - 1000
+        os.utime(token_path, (timestamp, timestamp))
+        async with studio_transport.connect(tmp_path):
+            pass
+        token = await studio_transport.StudioTokens(tmp_path).get_tokens()
+        assert token.refresh_token == ("rotated-refresh" if rotate else "mock-refresh")
 
-    asyncio.run(connect_twice())
-    assert len(exchanges) == 1
+    asyncio.run(use_studio())
+    assert len(exchanges) == 2
     assert exchanges[0]["code"] == ["mock-auth-code"]
 
 
@@ -594,3 +612,186 @@ def test_studio_oauth_callback_supports_manual_browser(print_url, monkeypatch, c
     assert not output.out
     assert (url in output.err) == print_url
     assert opened == ([] if print_url else [url])
+
+
+class FakeStudioOperations(FakeStudio):
+    def __init__(self):
+        super().__init__()
+        self.tasks = {}
+
+    async def list_tools(self, cursor=None):
+        page = await super().list_tools(cursor)
+        extra = {
+            studio_operations.MODEL_GRANT: ("format", "size_bytes"),
+            studio_operations.IMPORT: ("idempotency_key", "resource_key", "skip_normalization", "use_original_uv"),
+            studio_operations.GET_MOTION: ("motion_id",),
+            studio_operations.CREATION_TOOLS[studio_operations.LOW_POLY]:
+                ("idempotency_key", "source_model_id", "quad", "do_bake", "model_version", "face_limit"),
+            studio_operations.CREATION_TOOLS[studio_operations.RIG]:
+                ("idempotency_key", "source_model_id", "topology", "spec"),
+            studio_operations.CREATION_TOOLS[studio_operations.MOTION]: ("idempotency_key", "segments"),
+            studio_operations.CREATION_TOOLS[studio_operations.RETARGET]:
+                ("idempotency_key", "source_model_id", "motion_id", "motion_source"),
+            studio_operations.CREATION_TOOLS[studio_operations.UV]: ("idempotency_key", "source_model_id"),
+        }
+        page.tools.extend(
+            SimpleNamespace(name=name, inputSchema={
+                "properties": dict.fromkeys(required, {}), "required": list(required),
+            })
+            for name, required in extra.items()
+        )
+        for tool in page.tools:
+            if tool.name == studio_mcp.GENERATE:
+                tool.inputSchema["properties"].update({"quad": {}, "face_limit": {}})
+            if tool.name == studio_mcp.EXPORT:
+                tool.inputSchema["properties"]["animations"] = {}
+        return page
+
+    async def call_tool(self, name, args):
+        if name == studio_mcp.UPLOAD or name == studio_mcp.LOOKUP:
+            return await super().call_tool(name, args)
+        self.calls.append((name, args))
+        if name == studio_operations.MODEL_GRANT:
+            assert args["format"] == "glb"
+            data = {"upload_grant": {"upload_url": "https://uploads.example.net/model", "object_key": "import-key"}}
+        elif name == studio_mcp.TASK:
+            data = {"task": self.tasks[args["task_id"]]}
+        elif name == studio_operations.GET_MOTION:
+            assert args == {"motion_id": "motion-asset"}
+            data = {"motion": {"motion_id": "motion-asset", "download_url": "https://downloads.example.net/motion"}}
+        elif name == studio_mcp.EXPORT_RECORD:
+            data = {"export": {"download_url": f"https://downloads.example.net/{args['export_id']}"}}
+        else:
+            task_id = f"task-{len(self.tasks)}"
+            task = {"task_id": task_id, "status": "success"}
+            if name == studio_mcp.EXPORT:
+                if args.get("animations"):
+                    assert self.tasks[args["animations"][0]]["retarget_result"]["model_id"] == args["source_model_id"]
+                task["export_id"] = "animated-export" if args.get("animations") else f"export-{task_id}"
+            elif name == studio_operations.CREATION_TOOLS[studio_operations.MOTION]:
+                assert args["segments"] == [{"prompt": "Walk forward.", "duration_seconds": 4.0}]
+                task["motion_id"] = "motion-asset"
+            elif name == studio_operations.CREATION_TOOLS[studio_operations.RETARGET]:
+                assert args["motion_source"] == "user_generated" and args["motion_id"] == "motion-asset"
+                task["retarget_result"] = {"model_id": args["source_model_id"]}
+            else:
+                task["model_ids"] = [f"model-{task_id}"]
+                task["source_tool"] = name
+            self.tasks[task_id] = task
+            data = {"task": task}
+            self.lookups[args["idempotency_key"]] = (name, data)
+        if name in self.interrupt:
+            self.interrupt.remove(name)
+            raise httpx.ReadTimeout("Lost Studio response")
+        return SimpleNamespace(isError=False, structuredContent=data, content=[])
+
+    def transfer(self, request):
+        path = request.url.path
+        if path == "/image":
+            return super().transfer(request)
+        self.transfers.append((request.method, request.url.host))
+        assert "Authorization" not in request.headers
+        if request.method == "PUT":
+            assert request.content == glb()
+            return httpx.Response(200)
+        if path == "/motion":
+            return httpx.Response(200, stream=httpx.ByteStream(b"native motion data"))
+        document = {
+            "asset": {"version": "2.0"},
+            "meshes": [{"name": path, "primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}}]}],
+            "skins": [{"joints": [0]}],
+        }
+        if path == "/animated-export":
+            document["animations"] = [{"name": "walk"}]
+        data = json.dumps(document).encode()
+        data += b" " * (-len(data) % 4)
+        blob = struct.pack("<4sIII4s", b"glTF", 2, 32 + len(data), len(data), b"JSON") + data
+        blob += struct.pack("<I4s", 4, b"BIN\0") + b"\0" * 4
+        return httpx.Response(200, stream=httpx.ByteStream(blob))
+
+
+@pytest.fixture
+def studio_operations_api(monkeypatch, tmp_path):
+    fake = FakeStudioOperations()
+    client = httpx.AsyncClient
+
+    @asynccontextmanager
+    async def connection(path, *, login=False, print_url=False):
+        assert path == tmp_path / "pipetool/.cache/auth/tripo-studio"
+        yield fake
+
+    monkeypatch.setattr(studio_mcp, "connect", connection)
+    monkeypatch.setattr(studio_mcp.httpx, "AsyncClient",
+                        lambda **opts: client(transport=httpx.MockTransport(fake.transfer), **opts))
+    return fake
+
+
+def test_studio_operations_chain_and_reuse_offline(tmp_path, cli, studio_operations_api):
+    asset = define(tmp_path, "tripo.studio.smart_mesh", infile=png())
+    (asset / "external.glb").write_bytes(glb())
+    (tmp_path / "pipeline/recipes/sample.yaml").write_text("""
+version: 1
+type: sample
+targets: [animate, import_uv]
+steps:
+  model:
+    uses: tripo.studio.smart_mesh
+    approval: automatic
+    inputs: {main: {file: source}}
+    outputs: {main: model.glb}
+  retopo:
+    uses: tripo.studio.low_poly
+    approval: automatic
+    inputs: {main: {step: model, output: main}}
+    outputs: {main: low.glb}
+  uv:
+    uses: tripo.studio.uv_unwrap
+    approval: automatic
+    inputs: {main: {step: retopo, output: main}}
+    outputs: {main: uv.glb}
+  import_uv:
+    uses: tripo.studio.uv_unwrap
+    approval: automatic
+    inputs: {main: {file: external.glb}}
+    outputs: {main: imported_uv.glb}
+  rig:
+    uses: tripo.studio.rig
+    approval: automatic
+    inputs: {main: {step: uv, output: main}}
+    outputs: {main: rig.glb}
+  walk:
+    uses: tripo.studio.text_to_motion
+    approval: automatic
+    settings:
+      segments: [{prompt: Walk forward., duration_seconds: 4}]
+    outputs: {main: walk.motion}
+  animate:
+    uses: tripo.studio.retarget
+    approval: automatic
+    inputs:
+      main: {step: rig, output: main}
+      motion: {step: walk, output: main}
+    outputs: {main: animated.glb}
+""", encoding="utf-8")
+    fake = studio_operations_api
+    fake.interrupt.add(studio_operations.IMPORT)
+    cli("build", expected=3)
+    report = cli("build")
+    calls = fake.calls.copy()
+    writes = {name: args for name, args in calls if name in studio_operations.CREATION_TOOLS.values()}
+    assert writes[studio_mcp.GENERATE]["family"] == "smart_mesh"
+    assert writes[studio_mcp.GENERATE]["quad"] is False
+    assert writes["tripo_smart_low_poly_model"]["face_limit"] == 10000
+    assert writes["tripo_rig_model"]["spec"] == "mixamo"
+    assert sum(name == studio_operations.IMPORT for name, _ in calls) == 1
+    assert any(args.get("creation_tool") == studio_operations.IMPORT for name, args in calls
+               if name == studio_mcp.LOOKUP)
+    jobs = {item["step"]: item for item in cli("jobs")["jobs"]}
+    assert jobs["walk"]["studio_motion_id"] == "motion-asset"
+    assert jobs["rig"]["studio_model_id"] == writes["tripo_retarget_model"]["source_model_id"]
+    assert jobs["model"]["studio_model_id"] == writes["tripo_smart_low_poly_model"]["source_model_id"]
+    release = Path(report["publications"][0]["path"])
+    assert (release / "animate/animated.glb").read_bytes().startswith(b"glTF")
+    assert (asset / "walk/generated/walk.motion").read_bytes() == b"native motion data"
+    cli("build", "--offline")
+    assert fake.calls == calls

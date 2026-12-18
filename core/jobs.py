@@ -17,12 +17,15 @@ from core.store import (
     fingerprint, read_json, verified_copy, write_json,
 )
 from generators.codex import Codex
-from generators import studio_mcp
+from generators import studio_mcp, studio_operations
 from generators.tripo import ProviderFailed, ProviderUnavailable, SubmissionUncertain, Tripo
 from processors.formats import valid_output
 
 
-EXTERNAL = {"tripo": "tripo", "tripo.studio": "tripo_studio", "astra": "codex", "imagegen": "codex"}
+EXTERNAL = {
+    "tripo": "tripo", "astra": "codex", "imagegen": "codex",
+    **dict.fromkeys(("tripo.studio", *studio_operations.SCHEMAS), "tripo_studio"),
+}
 ACTIVE = {"prepared", "submitting", "submitted", "downloaded", "uncertain"}
 JOB_STATES = ACTIVE | {"failed", "recorded", "abandoned"}
 
@@ -98,6 +101,10 @@ class Jobs:
                         if job.get("studio_export_task_id") or job.get("studio_export_id"):
                             raise ConfigError("this Studio export already has a remote ID")
                         self.transition(path, job, "submitted", studio_export_task_id=task)
+                    elif job.get("studio_import_key") and not job.get("studio_source_model_id"):
+                        if job.get("studio_import_task_id"):
+                            raise ConfigError("this Studio import already has a remote ID")
+                        self.transition(path, job, "submitted", studio_import_task_id=task)
                     elif job.get("remote_id"):
                         raise ConfigError("this job already has a remote ID")
                     else:
@@ -125,6 +132,7 @@ class Jobs:
     def execute(
         self, key: Key, descriptor: Descriptor, inputs: dict[str, File], *,
         force: bool, offline: bool, referenced: set[str], run_id: str, wait=nullcontext,
+        studio_sources: dict[str, str] | None = None,
     ):
         lock = self.guard(key)
         try:
@@ -132,11 +140,11 @@ class Jobs:
         except portalocker.exceptions.LockException as error:
             raise BlockedError("provider job is active in another invocation") from error
         try:
-            return self._execute(key, descriptor, inputs, force, offline, referenced, run_id, wait)
+            return self._execute(key, descriptor, inputs, force, offline, referenced, run_id, wait, studio_sources or {})
         finally:
             lock.release()
 
-    def _execute(self, key, descriptor, inputs, force, offline, referenced, run_id, wait):
+    def _execute(self, key, descriptor, inputs, force, offline, referenced, run_id, wait, studio_sources):
         fp = fingerprint(descriptor.model_dump())
         entries = self.entries(key)
         for path, job in entries:
@@ -182,10 +190,13 @@ class Jobs:
             if offline:
                 raise BlockedError("offline mode cannot start or poll a provider job")
             with wait():
-                self.work(path, job, descriptor, inputs, output)
+                self.work(path, job, descriptor, inputs, output, studio_sources)
+        verify = (
+            lambda path, name: studio_operations.valid_result(descriptor.processor, path, name)
+        ) if descriptor.processor in studio_operations.SCHEMAS else valid_output
         if (
             not output.is_file() or output.is_symlink() or output.resolve() != output
-            or not valid_output(output, descriptor.outputs["main"])
+            or not verify(output, descriptor.outputs["main"])
         ):
             self.transition(path, job, "failed")
             raise ArtifactError(f"provider job {job['request_id']} produced an invalid output")
@@ -194,17 +205,21 @@ class Jobs:
             raise ArtifactError(f"provider job {job['request_id']} staged output changed")
         existing = self.store.get(fp, job["request_id"])
         if existing is None:
+            provider_refs = {
+                name: job[f"studio_{name}"] for name in ("model_id", "motion_id", "export_id")
+                if job.get(f"studio_{name}")
+            }
             existing = self.store.record(
                 key, descriptor, {"main": output}, kind="generative", persistent=True,
                 result_id=job["request_id"], provider=job["provider"],
-                task_id=job.get("remote_id"), usage=job.get("usage"),
+                task_id=job.get("remote_id"), usage=job.get("usage"), provider_refs=provider_refs or None,
             )
         elif existing[1].outputs["main"].integrity != (item.digest, item.size):
             raise ArtifactError(f"provider job {job['request_id']} disagrees with its stored result")
         self.transition(path, job, "recorded")
         return existing, job.get("forced", False)
 
-    def work(self, path, job, descriptor, inputs, target):
+    def work(self, path, job, descriptor, inputs, target, studio_sources):
         provider = job["provider"]
         try:
             if provider == "tripo":
@@ -217,15 +232,24 @@ class Jobs:
                 with atomic_file(target) as staged_download:
                     usage = client.retrieve(job["remote_id"], staged_download)
             elif provider == "tripo_studio":
-                reference = (
-                    self.stage(path.parent, inputs, provider)["main"]
-                    if job["state"] == "prepared" else None
-                )
+                def save(state, **fields):
+                    self.transition(path, job, state, **fields)
+
                 with atomic_file(target) as staged_download:
-                    usage = asyncio.run(studio_mcp.run(
-                        self.studio_auth, job, reference, staged_download, descriptor.settings,
-                        lambda state, **fields: self.transition(path, job, state, **fields),
-                    ))
+                    if descriptor.processor in studio_operations.SCHEMAS:
+                        staged = self.stage(path.parent, inputs, provider)
+                        usage = asyncio.run(studio_operations.run(
+                            self.studio_auth, job, staged, staged_download, descriptor.settings,
+                            studio_sources, save,
+                        ))
+                    else:
+                        reference = (
+                            self.stage(path.parent, inputs, provider)["main"]
+                            if job["state"] == "prepared" else None
+                        )
+                        usage = asyncio.run(studio_mcp.run(
+                            self.studio_auth, job, reference, staged_download, descriptor.settings, save,
+                        ))
             else:
                 if job["state"] == "submitted":
                     raise SubmissionUncertain("interrupted Codex session has no confirmed output")

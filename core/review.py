@@ -127,6 +127,7 @@ class Review:
             **entry, "asset": node.key.asset, "created_at": result.created_at, "kind": result.kind,
             "descriptor": result.descriptor.model_dump(), "origin": result.origin.model_dump(),
             "provider": result.provider, "task_id": result.task_id, "usage": result.usage,
+            **({"provider_refs": result.provider_refs} if result.provider_refs else {}),
             "selected": selected_entry["candidate"] if selected_entry else None,
             "candidate_paths": {port: str(item.path) for port, item in candidate.items()},
             "selected_paths": {port: str(item.path) for port, item in selected.items()},

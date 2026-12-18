@@ -14,7 +14,9 @@ from mcp import ClientSession
 from mcp.client.auth import OAuthClientProvider
 from mcp.client.auth.exceptions import OAuthFlowError
 from mcp.client.streamable_http import streamable_http_client
-from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
+from mcp.shared.auth import (
+    OAuthClientInformationFull, OAuthClientMetadata, OAuthMetadata, OAuthToken, ProtectedResourceMetadata,
+)
 from mcp.shared.exceptions import McpError
 import portalocker
 from pydantic import ValidationError
@@ -22,6 +24,7 @@ from pydantic import ValidationError
 from generators.tripo import ProviderFailed, ProviderUnavailable, SubmissionUncertain
 
 ENDPOINT = "https://msapi.tripo3d.ai/mcp"
+ISSUER = "https://oauth.tripo3d.ai"
 OAUTH_HOSTS = {"msapi.tripo3d.ai", "oauth.tripo3d.ai"}
 CALLBACK_PORT = 8717
 CALLBACK_PATH = "/oauth/callback"
@@ -48,6 +51,11 @@ class StudioTokens:
     async def get_tokens(self):
         return self.read("tokens.json", OAuthToken)
 
+    def expiry(self, tokens: OAuthToken):
+        if tokens.expires_in is not None:
+            return (self.path / "tokens.json").stat().st_mtime + max(0, tokens.expires_in - 30)
+        return None
+
     async def set_tokens(self, tokens):
         self.write("tokens.json", tokens)
 
@@ -56,6 +64,24 @@ class StudioTokens:
 
     async def set_client_info(self, client_info):
         self.write("client.json", client_info)
+
+
+class StudioOAuthProvider(OAuthClientProvider):
+    async def _handle_refresh_response(self, response: httpx.Response) -> bool:
+        # A successful refresh may leave the existing refresh token in force.
+        original = self.context.current_tokens
+        if response.status_code == 200 and original and original.refresh_token:
+            try:
+                updated = OAuthToken.model_validate_json(await response.aread())
+            except ValidationError:
+                return await super()._handle_refresh_response(response)
+            if not updated.refresh_token:
+                updated = updated.model_copy(update={"refresh_token": original.refresh_token})
+                self.context.current_tokens = updated
+                self.context.update_token_expiry(updated)
+                await self.context.storage.set_tokens(updated)
+                return True
+        return await super()._handle_refresh_response(response)
 
 
 class OAuthCallback:
@@ -145,19 +171,33 @@ async def connect(path: Path, *, login: bool = False, print_url: bool = False):
     callback = OAuthCallback(print_url=print_url)
     storage = StudioTokens(path)
     with credentials_lock(path):
-        if not login and (await storage.get_tokens() is None or await storage.get_client_info() is None):
+        tokens = await storage.get_tokens()
+        client = await storage.get_client_info()
+        if not login and (tokens is None or client is None):
             raise ProviderUnavailable("run studio login to authorize Tripo Studio")
         metadata = OAuthClientMetadata(
             client_name="pipetool",
             redirect_uris=[f"http://127.0.0.1:{CALLBACK_PORT}{CALLBACK_PATH}"],
             token_endpoint_auth_method="none",
-            scope="openid offline_access asset:read asset:download asset:upload asset:create task:read",
+            scope="openid offline_access asset:read asset:download asset:upload asset:create asset:edit task:read",
         )
-        auth = OAuthClientProvider(
+        auth = StudioOAuthProvider(
             ENDPOINT, metadata, storage,
             redirect_handler=callback.open if login else None,
             callback_handler=callback.receive if login else None,
         )
+        if tokens and client and client.issuer and client.issuer.rstrip("/") == ISSUER:
+            # The SDK reloads the token but starts each CLI invocation without its
+            # original expiry or discovered refresh endpoint.
+            auth.context.token_expiry_time = storage.expiry(tokens)
+            auth.context.auth_server_url = ISSUER
+            auth.context.oauth_metadata = OAuthMetadata(
+                issuer=ISSUER, authorization_endpoint=f"{ISSUER}/oauth2/authorize",
+                token_endpoint=f"{ISSUER}/oauth2/token",
+            )
+            auth.context.protected_resource_metadata = ProtectedResourceMetadata(
+                resource=ENDPOINT, authorization_servers=[ISSUER],
+            )
         try:
             async with httpx.AsyncClient(
                 auth=auth, timeout=30, event_hooks={"request": [official_oauth_host]},

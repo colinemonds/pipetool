@@ -139,6 +139,7 @@ class Result(Model):
     provider: str | None = None
     task_id: str | None = None
     usage: dict | None = None
+    provider_refs: dict[str, str] | None = None
 
 
 SCHEMA = """
@@ -286,7 +287,7 @@ class Store:
         self, key: Key, descriptor: Descriptor, staged: dict[str, Path], *,
         kind: str = "deterministic", persistent: bool = False,
         result_id: str | None = None, provider: str | None = None, task_id: str | None = None,
-        usage: dict | None = None,
+        usage: dict | None = None, provider_refs: dict[str, str] | None = None,
     ) -> tuple[Path, Result]:
         fp = fingerprint(descriptor.model_dump())
         outputs = {
@@ -306,7 +307,7 @@ class Store:
             version=1, result_id=result_id or str(uuid4()), fingerprint=fp, descriptor=descriptor,
             created_at=datetime.now(timezone.utc).isoformat(), kind=kind,
             origin=Origin(asset=key.asset, step=key.step), outputs=outputs,
-            provider=provider, task_id=task_id, usage=usage,
+            provider=provider, task_id=task_id, usage=usage, provider_refs=provider_refs,
         )
         path = self.manifest_path(result, persistent=persistent)
         write_json(path, result.model_dump(exclude_none=True))

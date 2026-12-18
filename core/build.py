@@ -21,7 +21,7 @@ from core.store import (
     fingerprint, hash_file, read_json, verified_copy, write_json,
 )
 from processors import local
-from generators import codex, studio_mcp, tripo
+from generators import codex, studio_mcp, studio_operations, tripo
 from processors import formats
 
 READY = {"source", "alias", "current", "reuse", "restore", "built"}
@@ -64,6 +64,7 @@ class Prepared:
     changes: dict[str, dict]
     lock: dict
     selected: dict
+    studio_sources: dict[str, str] = field(default_factory=dict)
 
 
 def generated_path(node: Node, relative: str) -> Path:
@@ -171,15 +172,23 @@ class Runner:
                 input_files=inputs, receipts=reports,
             )
         external = node.processor in EXTERNAL
+        studio_sources = {}
         if processor.run is None and not external:
             return Action("blocked", f"processor {node.processor} is unavailable", changes)
         if external:
             self.check_provider_contract(node, settings, inputs)
             script = {"tripo": tripo, "tripo.studio": studio_mcp}.get(node.processor, codex)
+            if node.processor in studio_operations.SCHEMAS:
+                script = studio_operations
+                studio_sources = self.studio_sources(node, inputs, settings)
             dependencies = {
                 "processor_script": hash_file(Path(script.__file__))[0],
                 "file_formats": hash_file(Path(formats.__file__))[0],
             }
+            if script is studio_operations:
+                dependencies["studio_tools"] = hash_file(Path(studio_mcp.__file__))[0]
+                if studio_sources:
+                    dependencies["studio_sources"] = fingerprint(studio_sources)
         else:
             dependencies = {"processor_script": self.script_hash}
         descriptor = Descriptor(
@@ -188,7 +197,7 @@ class Runner:
             dependencies=dependencies,
         )
         fp = fingerprint(descriptor.model_dump())
-        return Prepared(descriptor, fp, inputs, changes, lock, selected)
+        return Prepared(descriptor, fp, inputs, changes, lock, selected, studio_sources)
 
     def visit(
         self, node: Node, *, connection: sqlite3.Connection | None = None,
@@ -327,12 +336,45 @@ class Runner:
             raise ConfigError(f"{node.key}: provider requires a single main output")
         if node.processor in {"tripo", "tripo.studio"} and (set(inputs) != {"main"} or suffix != ".glb"):
             raise ConfigError(f"{node.key}: Tripo requires a main image input and GLB output")
+        if node.processor in studio_operations.SCHEMAS:
+            if node.processor == studio_operations.MOTION:
+                expected, extension = set(), ".motion"
+            elif node.processor == studio_operations.RETARGET and settings["preset"] is None:
+                expected, extension = {"main", "motion"}, ".glb"
+            else:
+                expected, extension = {"main"}, ".glb"
+            if set(inputs) != expected or suffix != extension:
+                ports = ", ".join(sorted(expected)) or "no input ports"
+                raise ConfigError(f"{node.key}: {node.processor} requires {ports} and a {extension} output")
         if node.processor == "imagegen" and (suffix != ".png" or not settings["prompt"].strip()):
             raise ConfigError(f"{node.key}: image generation requires a prompt and PNG output")
         if node.processor == "astra" and (
             set(inputs) != {"main"} or suffix not in {".glb", ".blend"} or not settings["instructions"].strip()
         ):
             raise ConfigError(f"{node.key}: Astra requires a main model, instructions and GLB or Blender output")
+
+    def studio_sources(self, node: Node, inputs: dict[str, File], settings: dict) -> dict[str, str]:
+        sources = {}
+        for role, binding in node.inputs.items():
+            if not isinstance(binding, OutputRef) or role not in {"main", "motion"}:
+                continue
+            result = self.actions[binding.key].result
+            if (
+                result is None or result.provider != "tripo_studio"
+                or result.outputs[binding.port].sha256 != inputs[role].digest
+            ):
+                continue
+            refs = result.provider_refs or {}
+            if role == "motion" and refs.get("motion_id"):
+                sources["motion_id"] = refs["motion_id"]
+            elif role == "main" and node.processor != studio_operations.SMART_MESH:
+                if refs.get("model_id"):
+                    sources["model_id"] = refs["model_id"]
+                elif result.descriptor.processor == "tripo.studio" and result.task_id:
+                    sources["model_task"] = result.task_id
+        if node.processor == studio_operations.RETARGET and not (settings["preset"] or sources.get("motion_id")):
+            raise ConfigError(f"{node.key}: link the motion port to an accepted Studio text-to-motion result")
+        return sources
 
     def execute_provider(self, node, prepared, connection, *, force=False):
         @contextmanager
@@ -348,7 +390,7 @@ class Runner:
         )
         (path, result), forced = self.jobs.execute(
             node.key, prepared.descriptor, prepared.inputs, force=force, offline=self.offline,
-            referenced=referenced, run_id=self.run_id, wait=wait,
+            referenced=referenced, run_id=self.run_id, wait=wait, studio_sources=prepared.studio_sources,
         )
         graph = load_graph(self.graph.paths)
         updated = graph.nodes.get(node.key)
