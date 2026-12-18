@@ -59,18 +59,18 @@ targets: [reduced, unchanged, roundtrip]
 steps:
   reduced:
     uses: blender.lod
-    inputs: {main: {file: source.glb}}
+    inputs: {main: {file: assets/sample/source.glb}}
     settings: {target_triangles: 300}
     outputs: {main: lod.glb}
     checks: [glb_readable]
   unchanged:
     uses: blender.lod
-    inputs: {main: {file: source.glb}}
+    inputs: {main: {file: assets/sample/source.glb}}
     outputs: {main: lod.glb}
     checks: [glb_readable]
   native:
     uses: blender.lod
-    inputs: {main: {file: source.glb}}
+    inputs: {main: {file: assets/sample/source.glb}}
     settings: {target_triangles: 300}
     outputs: {main: lod.blend}
     checks: [mesh_readable]

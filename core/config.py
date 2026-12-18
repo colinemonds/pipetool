@@ -349,7 +349,7 @@ def compile_asset(paths: WorkspacePaths, file: Path, recipes: dict) -> tuple[Ass
     return definition, recipe, overrides
 
 
-def compile_node(directory: Path, key: Key, step: Step, override: Override | None, approval) -> Node:
+def compile_node(paths: WorkspacePaths, directory: Path, key: Key, step: Step, override: Override | None, approval) -> Node:
     bindings = step.inputs | (override.inputs if override else {})
     processor = step.uses
     if override and override.generator:
@@ -361,14 +361,14 @@ def compile_node(directory: Path, key: Key, step: Step, override: Override | Non
     for port, binding in bindings.items():
         identifier(port)
         inputs[port] = (
-            confined(directory, binding.file) if binding.file is not None
+            confined(paths.data_root, binding.file) if binding.file is not None
             else OutputRef(Key(binding.asset or key.asset, binding.step), binding.output)
         )
     if override and override.file is not None:
         if len(step.outputs) != 1:
             raise ConfigError("a file source requires exactly one output")
         processor = "source"
-        inputs = {"main": confined(directory, override.file)}
+        inputs = {"main": confined(paths.data_root, override.file)}
         approval = "automatic"
     elif step.optional and override is None:
         if set(inputs) != {"main"} or len(step.outputs) != 1:
@@ -397,7 +397,7 @@ def load_graph(paths: WorkspacePaths) -> Graph:
             for name, step in recipe.steps.items():
                 key = Key(definition.id, name)
                 nodes[key] = compile_node(
-                    file.parent, key, step, overrides.get(name), definition.approval.get(name)
+                    paths, file.parent, key, step, overrides.get(name), definition.approval.get(name)
                 )
         except (ConfigError, ValidationError) as error:
             raise ConfigError(f"{file}: {error}") from error

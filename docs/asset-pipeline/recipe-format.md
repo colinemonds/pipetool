@@ -36,7 +36,7 @@ inputs:
     step: export
     output: main
   clips:
-    file: animations.glb
+    file: assets/characters/human_base/animations.glb
 outputs:
   main: character.glb
 ```
@@ -48,7 +48,7 @@ outputs:
 - Load UTF-8 YAML as a single safe document with string keys and JSON-compatible values. Reject duplicate keys, aliases, custom tags, nonfinite floats, implicit dates, unknown fields and unsupported versions. Use YAML 1.2 scalar rules. Errors include path, field and line if available.
 - Require `version: 1`, `type` matching the recipe filename, nonempty `targets` and a `steps` mapping. Use lowercase ASCII identifiers beginning with a letter, followed by letters, digits or underscores. Asset IDs join these segments with slashes. Reject path traversal, absolute paths, symlink escapes, reserved Windows names and case-insensitive collisions.
 - Each step requires a registered `uses` processor and an `outputs` mapping from port to unique relative filename beneath its generated directory. Require a `main` port. Allow `inputs`, `settings`, `preset`, `approval`, `checks`, `requires` and `optional`. Missing collections are empty. Reject duplicate output paths and incompatible input types before execution.
-- Each input binding must contain either `step` and `output` with an optional `asset`, or only `file` relative to the owning object. Omitted `asset` means the current object. Reject scalar bindings, missing or unknown outputs, mixed source forms and unknown keys. Check the named output against the producer's declared outputs. Data edges consume effective file hashes and require current acceptance and prerequisite checks across assets.
+- Each input binding must contain either `step` and `output` with an optional `asset`, or only `file` relative to the `pipeline/` data root. For example, `art/references/style.png` shares a project reference and `assets/characters/base/animations.glb` selects an object file. Reject absolute paths, traversal, symlink escapes, scalar bindings, missing or unknown outputs, mixed source forms and unknown keys. File inputs are read-only sources. Record their hashes as dependencies so edits invalidate consumers. Omitted `asset` on a step binding means the current object. Check the named output against the producer's declared outputs. Data edges consume effective file hashes and require current acceptance and prerequisite checks across assets.
 - `requires` lists successful prerequisite step references. These create scheduling and publication edges only. `checks` lists registered validators run on a candidate before promotion and again on changed effective bytes. Run checks with their own versioned fingerprints. Neither mechanism permits reusing a stale pass. A check needing an exported file must run on that candidate or downstream to avoid a cycle.
 - An optional step absent from the object aliases its single main input. Require identical input and output types and exactly one output. No job, approval or override is created for the alias. Reject disabling a step with an unresolved human override. Adding the `refinement` block enables Astra in the weapon recipe.
 - Object step mappings override recipe defaults. Merge inputs by receiving port, replacing each overridden binding in full so no previous asset or file carries over. `generator` selects a compatible registered implementation allowed by the recipe's processor family. A file-only step override selects a read-only source with automatic acceptance after checks. It replaces generator inputs and settings. Track its bytes directly.

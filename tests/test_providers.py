@@ -49,7 +49,7 @@ def define(root, processor, *, infile=None, output="output.glb", settings="", ch
     binding = ""
     if infile is not None:
         (asset / "source").write_bytes(infile)
-        binding = "    inputs: {main: {file: source}}\n"
+        binding = "    inputs: {main: {file: assets/one/source}}\n"
     recipes = root / "pipeline/recipes"
     recipes.mkdir()
     (recipes / "sample.yaml").write_text(
@@ -758,7 +758,7 @@ steps:
   model:
     uses: tripo.studio.smart_mesh
     approval: automatic
-    inputs: {main: {file: source}}
+    inputs: {main: {file: assets/one/source}}
     outputs: {main: model.glb}
   retopo:
     uses: tripo.studio.low_poly
@@ -773,7 +773,7 @@ steps:
   import_uv:
     uses: tripo.studio.uv_unwrap
     approval: automatic
-    inputs: {main: {file: external.glb}}
+    inputs: {main: {file: assets/one/external.glb}}
     outputs: {main: imported_uv.glb}
   rig:
     uses: tripo.studio.rig

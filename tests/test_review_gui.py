@@ -15,7 +15,7 @@ def test_dashboard_review_build_and_image_round_trip(tmp_path, monkeypatch):
     recipe.write_text(
         "version: 1\ntype: fixture\ntargets: [image]\nsteps:\n"
         "  image:\n    uses: fixture.copy\n    approval: manual\n"
-        "    inputs: {main: {file: source.png}}\n    outputs: {main: test.png}\n",
+        "    inputs: {main: {file: assets/example/source.png}}\n    outputs: {main: test.png}\n",
         encoding="utf-8",
     )
     asset = tmp_path / "pipeline/assets/example/asset.yaml"
