@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pipetool Review</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>Pipetool Review</h1>
+    <button id="refresh" type="button">Refresh</button>
+  </header>
+  <main>
+    <nav aria-label="Dashboard views">
+      <button type="button" data-view="review" aria-pressed="true">Candidates <span id="candidate-count"></span></button>
+      <button type="button" data-view="pipeline" aria-pressed="false">Pipeline <span id="stage-count"></span></button>
+      <button type="button" data-view="jobs" aria-pressed="false">Provider jobs <span id="job-count"></span></button>
+    </nav>
+    <p id="feedback" role="status">Loading workspace…</p>
+    <section id="review" aria-label="Candidates">
+      <div class="review-layout">
+        <aside>
+          <div id="candidates" aria-label="Pending candidates"></div>
+        </aside>
+        <div id="review-detail" hidden>
+          <div class="detail-heading">
+            <h2 id="candidate-title"></h2>
+            <p id="candidate-meta" class="muted"></p>
+          </div>
+          <div class="toolbar">
+            <label for="output">Output</label>
+            <select id="output"></select>
+            <button type="button" id="open">Open in default app</button>
+          </div>
+          <figure id="preview" hidden>
+            <img id="image" alt="Candidate preview">
+            <figcaption id="image-error" hidden>Preview unavailable. Use Open in default app.</figcaption>
+          </figure>
+          <p id="candidate-notice" hidden></p>
+          <h3>Checks</h3>
+          <ul id="checks"></ul>
+          <div class="toolbar">
+            <button type="button" id="approve" class="primary">Approve</button>
+            <button type="button" id="reject">Reject</button>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section id="pipeline" aria-label="Pipeline stages" hidden>
+      <div class="toolbar">
+        <label for="asset">Asset</label><select id="asset"></select>
+        <label for="stage">Stage</label><select id="stage"></select>
+        <button type="button" id="build" class="primary">Build asset</button>
+        <button type="button" id="regenerate">Regenerate stage</button>
+        <label class="checkbox"><input type="checkbox" id="offline"> Offline</label>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Asset</th><th>Stage</th><th>State</th><th>Details</th></tr></thead>
+          <tbody id="stages"></tbody>
+        </table>
+      </div>
+    </section>
+    <section id="jobs" aria-label="Provider jobs" hidden>
+      <div class="toolbar"><label class="checkbox"><input type="checkbox" id="active" checked> Active jobs only</label></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Asset</th><th>Stage</th><th>Provider</th><th>State</th><th>Job ID</th></tr></thead>
+          <tbody id="job-rows"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
