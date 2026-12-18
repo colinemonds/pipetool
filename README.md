@@ -2,9 +2,9 @@
 
 # Pipetool
 
-Pipetool is a recipe-driven asset pipeline for video games. It is essentially `make` for non-reproducible builds, where highly nondeterministic processes such as AI generation of assets is part of the build process. 
+Pipetool is a recipe-driven asset pipeline for video games. It is essentially `make` for non-reproducible builds, where highly nondeterministic processes such as AI generation of assets are part of the build process. 
 
-Consider a scenario where you hand-modeled a human character, and then asked the AI to create several slightly changed variants of that character. You will want to review each of the generations and ensure it matches your expectations. Pipetool will tell you what you have reviewed already and what not, and will allow you to re-generate assets that fail to match your expectations. In addition, if you later make changes to the base model, Pipetool will realize that and consider the variants stale, allowing you to either regenerate them completely or three-way merging them with your base model changes using Astra 6.3's Blender skills. 
+Consider a scenario where you hand-modeled a human character, and then asked the AI to create several slightly changed variants of that character. You will want to review each of the generations and ensure it matches your expectations. Pipetool will tell you what you have reviewed already and what not, and will allow you to re-generate assets that fail to match your expectations. In addition, if you later make changes to the base model, Pipetool will realize that and consider the variants stale, allowing you to either regenerate them completely or to three-way merge your base model changes into them using Astra 6.3's Blender skills. 
 
 Pipetool provides a command-line interface and a local browser dashboard.
 
