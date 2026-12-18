@@ -1,4 +1,4 @@
-"""Local provider settings and on-demand credential lookup."""
+"""Local tool settings and on-demand credential lookup."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,23 +43,33 @@ class ProviderConfig:
     codex_home: Path | None = None
     codex_executable: str = "codex"
     secrets_file: Path | None = None
+    blender_executable: str = "blender"
 
     @classmethod
     def load(cls, explicit: Path | None = None) -> "ProviderConfig":
         path = (explicit or Path.cwd() / ".pipetool.config").absolute()
         settings = read_settings(path, optional=explicit is None)
-        if settings.keys() - {"CODEX_HOME", "CODEX_EXECUTABLE", "API_SECRETS_FILE"}:
-            raise ConfigError(f"{path}: unknown setting; use CODEX_HOME, CODEX_EXECUTABLE or API_SECRETS_FILE")
+        supported = {"CODEX_HOME", "CODEX_EXECUTABLE", "API_SECRETS_FILE", "BLENDER_EXECUTABLE"}
+        if settings.keys() - supported:
+            raise ConfigError(f"{path}: unknown setting; expected one of {', '.join(sorted(supported))}")
 
         def local_path(value: str) -> Path:
             return (path.parent / Path(value).expanduser()).resolve()
 
+        def executable(key: str, default: str) -> str:
+            value = settings.get(key) or default
+            if "/" in value or "\\" in value or Path(value).is_absolute():
+                return str(local_path(value))
+            return value
+
         home = settings.get("CODEX_HOME")
-        executable = settings.get("CODEX_EXECUTABLE") or "codex"
-        if "/" in executable or "\\" in executable or Path(executable).is_absolute():
-            executable = str(local_path(executable))
         secrets = settings.get("API_SECRETS_FILE")
-        return cls(local_path(home) if home else None, executable, local_path(secrets) if secrets else None)
+        return cls(
+            codex_home=local_path(home) if home else None,
+            codex_executable=executable("CODEX_EXECUTABLE", "codex"),
+            secrets_file=local_path(secrets) if secrets else None,
+            blender_executable=executable("BLENDER_EXECUTABLE", "blender"),
+        )
 
     def tripo_api_key(self) -> str | None:
         if self.secrets_file is None:

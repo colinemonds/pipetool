@@ -18,6 +18,7 @@ from generators.codex import AstraSettings, ImageSettings
 from generators.studio_mcp import StudioSettings
 from generators.studio_operations import SCHEMAS as STUDIO_OPERATIONS
 from generators.tripo import TripoSettings
+from processors import blender
 from processors.local import PROCESSORS as LOCAL_PROCESSORS, Processor
 
 PROCESSORS = LOCAL_PROCESSORS | {
@@ -411,6 +412,11 @@ def load_graph(paths: WorkspacePaths) -> Graph:
             required = PROCESSORS[node.processor].inputs
             if set(node.inputs) != required:
                 raise ConfigError(f"{node.key}: expected inputs {', '.join(sorted(required)) or '(none)'}")
+        if node.processor == "blender.export":
+            if "main" not in node.inputs or node.inputs.keys() - blender.INPUT_PORTS:
+                raise ConfigError(f"{node.key}: Blender export needs main and accepts lod, collision and materials")
+            if set(node.outputs) != {"main"} or Path(node.outputs["main"]).suffix.lower() != ".glb":
+                raise ConfigError(f"{node.key}: Blender export needs a single main .glb output")
         for filename in node.outputs.values():
             confined(node.directory, f"{node.key.step}/generated/{filename}")
     sorter = TopologicalSorter({key: sorted(nodes[key].dependencies) for key in sorted(nodes)})

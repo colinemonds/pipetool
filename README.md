@@ -63,6 +63,28 @@ The dashboard shows build and provider job status, previews images, and lets you
 
 Use `status`, `explain ASSET`, and `dependents ASSET` to inspect work. Use `edit ASSET --step STEP` to start a tracked manual edit, `conflicts` to find edits whose bases changed, and `restore ASSET --offline` to recover a published release from versioned artifacts. Add `--json` for structured output or run `pipeline.py --help` for the full command list.
 
+## Export a GLB with Blender
+
+Install Blender with its bundled glTF importer and exporter. Pipetool looks for `blender` on `PATH`. Set `BLENDER_EXECUTABLE` in `.pipetool.config` to select a different Blender installation.
+
+Add a step like this under `steps` and include `export` in the recipe's targets.
+
+```yaml
+  export:
+    uses: blender.export
+    inputs:
+      main: {file: model.blend}
+    settings: {format: glb}
+    outputs: {main: model.glb}
+    checks: [glb_readable]
+```
+
+`main` accepts a Blender file or a self-contained GLB with mesh geometry. For Blender files, pack textures, make linked data local, and author one Blender unit per meter. Pipetool exports the active scene with materials, skins, morph targets and animation supported by Blender's glTF exporter.
+
+Optional `lod` and `collision` inputs accept a single-scene Blender file or a self-contained GLB. Each is grouped under a node with a matching `pipetool_role` glTF extra for the game importer. Optional `materials` accepts a Blender file containing material datablocks. Names in that file replace matching material slots on the main model and LODs.
+
+Run `build ASSET --offline` to export. The fingerprint includes the Blender build and export scripts, so an unchanged second build reuses the result.
+
 ## Configure providers
 
 For online generation, put provider settings in `.pipetool.config` in the directory where you run the tool, or select a file with `--config PATH`. Use `KEY=VALUE` entries. Relative paths resolve from the config file's directory.

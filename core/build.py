@@ -22,7 +22,7 @@ from core.store import (
 )
 from processors import local
 from generators import codex, studio_mcp, studio_operations, tripo
-from processors import formats
+from processors import blender, formats
 
 READY = {"source", "alias", "current", "reuse", "restore", "built"}
 ISSUE_CODES = {"failed": 4, "invalid": 2, "blocked": 3}
@@ -85,6 +85,7 @@ class Runner:
         self.store = Store(graph.paths)
         self.overrides = Overrides(self.store)
         self.jobs = Jobs(self.store, providers)
+        self.providers = providers
         self.offline = offline
         self.remote_wait = remote_wait
         self.run_id = str(uuid4())
@@ -93,6 +94,13 @@ class Runner:
     @cached_property
     def script_hash(self) -> str:
         return hash_file(Path(local.__file__))[0]
+
+    @cached_property
+    def blender_version(self) -> str | blender.BlenderUnavailable:
+        try:
+            return blender.version(self.providers.blender_executable)
+        except blender.BlenderUnavailable as error:
+            return error
 
     def process(
         self, scope: set[Key], *, connection: sqlite3.Connection | None = None,
@@ -173,6 +181,7 @@ class Runner:
             )
         external = node.processor in EXTERNAL
         studio_sources = {}
+        tools = {}
         if processor.run is None and not external:
             return Action("blocked", f"processor {node.processor} is unavailable", changes)
         if external:
@@ -189,12 +198,21 @@ class Runner:
                 dependencies["studio_tools"] = hash_file(Path(studio_mcp.__file__))[0]
                 if studio_sources:
                     dependencies["studio_sources"] = fingerprint(studio_sources)
+        elif node.processor == "blender.export":
+            if isinstance(self.blender_version, blender.BlenderUnavailable):
+                raise BlockedError(f"Blender unavailable: {self.blender_version}")
+            tools = {"blender": self.blender_version}
+            dependencies = {
+                "processor_script": hash_file(Path(blender.__file__))[0],
+                "blender_script": hash_file(blender.EXPORT_SCRIPT)[0],
+                "file_formats": hash_file(Path(formats.__file__))[0],
+            }
         else:
             dependencies = {"processor_script": self.script_hash}
         descriptor = Descriptor(
             version=1, processor=node.processor, revision=processor.revision, settings=settings,
             inputs={port: item.digest for port, item in inputs.items()}, outputs=node.outputs,
-            dependencies=dependencies,
+            dependencies=dependencies, tools=tools,
         )
         fp = fingerprint(descriptor.model_dump())
         return Prepared(descriptor, fp, inputs, changes, lock, selected, studio_sources)
@@ -396,7 +414,7 @@ class Runner:
         updated = graph.nodes.get(node.key)
         if updated is None or updated.checks != node.checks or updated.approval != node.approval:
             raise BlockedError("recipe changed during the provider job; review the new plan")
-        verify = Runner(graph, offline=True)
+        verify = Runner(graph, offline=True, providers=self.providers)
         verify.process(graph.ancestors(updated.dependencies), validate=True)
         current = verify.prepare(updated)
         if (
@@ -528,7 +546,10 @@ class Runner:
             }
             for path in staged_outputs.values():
                 path.parent.mkdir(parents=True, exist_ok=True)
-            processor.run(staged_inputs, descriptor.settings, staged_outputs)
+            if node.processor == "blender.export":
+                processor.run(staged_inputs, staged_outputs, self.providers.blender_executable)
+            else:
+                processor.run(staged_inputs, descriptor.settings, staged_outputs)
             outputs = {port: File.read(path) for port, path in staged_outputs.items()}
             if not processor.generative:
                 previous = self.store.find(prepared.fingerprint)

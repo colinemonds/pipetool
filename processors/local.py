@@ -1,4 +1,4 @@
-"""Offline fixture processors and identifiers for planned integrations."""
+"""Local processor registry and offline fixtures."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -7,6 +7,8 @@ from typing import Callable
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from processors import blender
 
 
 class CopySettings(BaseModel):
@@ -55,10 +57,11 @@ PROCESSORS = {
     "fixture.copy": Processor(settings=CopySettings, inputs=frozenset({"main"}), run=copy_input),
     "fixture.write": Processor(settings=WriteSettings, run=write_text),
     "fixture.generate": Processor(settings=WriteSettings, run=generate_variant, generative=True),
+    "blender.export": Processor(settings=blender.ExportSettings, inputs=blender.INPUT_PORTS, run=blender.export_glb),
     **{name: Processor(generative=True) for name in ("imagegen", "tripo", "tripo.rig", "astra")},
     **{name: Processor() for name in (
         "blender.cleanup", "blender.lod", "blender.collision", "blender.materials",
-        "blender.export", "blender.preview", "blender.character", "validate.weapon",
+        "blender.preview", "blender.character", "validate.weapon",
         "validate.skeleton", "validate.animation", "validate.fit",
     )},
 }
