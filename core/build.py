@@ -344,6 +344,8 @@ class Runner:
         if node.processor in studio_operations.SCHEMAS:
             if node.processor == studio_operations.MOTION:
                 expected, extension = set(), ".motion"
+            elif node.processor == studio_operations.SMART_MESH and settings["prompt"] is not None:
+                expected, extension = set(), ".glb"
             elif node.processor == studio_operations.RETARGET and settings["preset"] is None:
                 expected, extension = {"main", "motion"}, ".glb"
             else:

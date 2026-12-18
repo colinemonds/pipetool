@@ -19,6 +19,8 @@ RIG = "tripo.studio.rig"
 MOTION = "tripo.studio.text_to_motion"
 RETARGET = "tripo.studio.retarget"
 UV = "tripo.studio.uv_unwrap"
+SEGMENT = "tripo.studio.segment"
+TEXTURE = "tripo.studio.texture"
 MODEL_GRANT = "tripo_create_model_upload_grant"
 IMPORT = "tripo_import_model"
 GET_MOTION = "tripo_get_motion_asset"
@@ -30,6 +32,8 @@ CREATION_TOOLS = {
     MOTION: "tripo_text_to_motion",
     RETARGET: "tripo_retarget_model",
     UV: "tripo_uv_unwrap",
+    SEGMENT: "tripo_segment_model",
+    TEXTURE: "tripo_texture_model",
 }
 
 
@@ -69,9 +73,20 @@ class RetargetSettings(Settings):
     preset: str | None = Field(default=None, pattern=r"^preset:[a-zA-Z0-9_:-]+$", max_length=128)
 
 
+class SegmentSettings(Settings):
+    segmentation_granularity: Literal["simple", "balanced", "detailed"] = "balanced"
+
+
+class TextureSettings(Settings):
+    prompt: str = Field(min_length=1, max_length=4000, pattern=r"\S")
+    texture_quality: Literal["standard", "detailed", "extreme"] = "standard"
+    delight: bool = False
+
+
 SCHEMAS = {
     SMART_MESH: SmartMeshSettings, LOW_POLY: LowPolySettings, RIG: RigSettings,
     MOTION: MotionSettings, RETARGET: RetargetSettings, UV: Settings,
+    SEGMENT: SegmentSettings, TEXTURE: TextureSettings,
 }
 PHASES = {
     "import": ("studio_import_key", "studio_import_task_id"),
@@ -166,16 +181,23 @@ async def operation_inputs(tools, job, staged, sources, settings, save):
     if processor == MOTION:
         return {"segments": settings["segments"]}
     if processor == SMART_MESH:
+        reference = (
+            {"prompt_text": settings["prompt"]} if settings["prompt"] is not None
+            else {"image_key": await studio.upload(tools, staged["main"])}
+        )
         return {
-            "image_key": await studio.upload(tools, staged["main"]), "family": "smart_mesh",
+            **reference, "family": "smart_mesh",
             "model_version": settings["model"], "face_limit": settings["face_limit"],
             "texture": settings["texture"], "quad": settings["quad"],
             "pbr": settings["pbr"] if settings["texture"] else None,
         }
     source = await source_model(tools, job, staged["main"], sources, save)
     payload = {"source_model_id": source}
-    if processor in {LOW_POLY, RIG}:
+    if processor in {LOW_POLY, RIG, SEGMENT}:
         payload.update(settings)
+    if processor == TEXTURE:
+        payload.update(prompt_text=settings["prompt"], texture_quality=settings["texture_quality"],
+                       delight=settings["delight"])
     if processor == RETARGET:
         preset = settings["preset"]
         payload.update(
@@ -221,7 +243,12 @@ async def run(auth, job, staged, target, settings, sources, save):
         creation = CREATION_TOOLS[processor]
         required = {creation, studio.TASK, studio.LOOKUP}
         if processor == SMART_MESH:
-            required.add(studio.UPLOAD)
+            if settings["prompt"] is None:
+                required.add(studio.UPLOAD)
+            else:
+                required.remove(creation)
+                creation = studio.GENERATE_TEXT
+                required.add(creation)
         elif processor != MOTION and not (sources.get("model_id") or sources.get("model_task")):
             required.update((MODEL_GRANT, IMPORT))
         required.update({GET_MOTION} if processor == MOTION else {studio.EXPORT, studio.EXPORT_RECORD})

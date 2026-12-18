@@ -650,6 +650,10 @@ class FakeStudioOperations(FakeStudio):
             studio_operations.CREATION_TOOLS[studio_operations.RETARGET]:
                 ("idempotency_key", "source_model_id", "motion_id", "motion_source"),
             studio_operations.CREATION_TOOLS[studio_operations.UV]: ("idempotency_key", "source_model_id"),
+            studio_operations.CREATION_TOOLS[studio_operations.SEGMENT]:
+                ("idempotency_key", "source_model_id", "segmentation_granularity"),
+            studio_operations.CREATION_TOOLS[studio_operations.TEXTURE]:
+                ("idempotency_key", "source_model_id", "prompt_text", "texture_quality", "delight"),
         }
         page.tools.extend(
             SimpleNamespace(name=name, inputSchema={
@@ -658,7 +662,7 @@ class FakeStudioOperations(FakeStudio):
             for name, required in extra.items()
         )
         for tool in page.tools:
-            if tool.name == studio_mcp.GENERATE:
+            if tool.name in {studio_mcp.GENERATE, studio_mcp.GENERATE_TEXT}:
                 tool.inputSchema["properties"].update({"quad": {}, "face_limit": {}})
             if tool.name == studio_mcp.EXPORT:
                 tool.inputSchema["properties"]["animations"] = {}
@@ -810,5 +814,61 @@ steps:
     release = Path(report["publications"][0]["path"])
     assert (release / "animate/animated.glb").read_bytes().startswith(b"glTF")
     assert (asset / "walk/generated/walk.motion").read_bytes() == b"native motion data"
+    cli("build", "--offline")
+    assert fake.calls == calls
+
+
+def test_studio_text_smart_mesh_segments_unwraps_and_textures(tmp_path, cli, studio_operations_api):
+    define(tmp_path, "tripo.studio.smart_mesh")
+    (tmp_path / "pipeline/recipes/sample.yaml").write_text("""
+version: 1
+type: sample
+targets: [model]
+steps:
+  mesh:
+    uses: tripo.studio.smart_mesh
+    approval: automatic
+    settings: {model: Nexus-v2.0-20260801, prompt: A sports coupe, quad: true}
+    outputs: {main: mesh.glb}
+  segment:
+    uses: tripo.studio.segment
+    approval: automatic
+    inputs: {main: {step: mesh, output: main}}
+    settings: {segmentation_granularity: detailed}
+    outputs: {main: segment.glb}
+  unwrap:
+    uses: tripo.studio.uv_unwrap
+    approval: automatic
+    inputs: {main: {step: segment, output: main}}
+    outputs: {main: unwrap.glb}
+  model:
+    uses: tripo.studio.texture
+    approval: automatic
+    inputs: {main: {step: unwrap, output: main}}
+    settings: {prompt: Cobalt blue paint, delight: true}
+    outputs: {main: model.glb}
+""", encoding="utf-8")
+    fake = studio_operations_api
+    fake.interrupt.add(studio_operations.CREATION_TOOLS[studio_operations.SEGMENT])
+    cli("build", expected=3)
+    report = cli("build")
+    assert report["publications"]
+    jobs = {item["step"]: item for item in cli("jobs")["jobs"]}
+    text_calls = [args for name, args in fake.calls if name == studio_mcp.GENERATE_TEXT]
+    assert len(text_calls) == 1
+    assert text_calls[0]["prompt_text"] == "A sports coupe"
+    assert text_calls[0]["family"] == "smart_mesh"
+    assert text_calls[0]["quad"] is True
+    for step, upstream, operation, settings in (
+        ("segment", "mesh", studio_operations.SEGMENT, {"segmentation_granularity": "detailed"}),
+        ("unwrap", "segment", studio_operations.UV, {}),
+        ("model", "unwrap", studio_operations.TEXTURE,
+         {"prompt_text": "Cobalt blue paint", "texture_quality": "standard", "delight": True}),
+    ):
+        calls = [args for name, args in fake.calls if name == studio_operations.CREATION_TOOLS[operation]]
+        assert calls == [{"source_model_id": jobs[upstream]["studio_model_id"],
+                          "idempotency_key": jobs[step]["request_id"], **settings}]
+    assert not any(method == "PUT" for method, _ in fake.transfers)
+    calls = fake.calls.copy()
     cli("build", "--offline")
     assert fake.calls == calls
