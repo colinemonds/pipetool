@@ -4,6 +4,8 @@ version = "0.1.0"
 description = "CLI asset pipeline for the microscope game repository"
 requires-python = ">=3.12"
 dependencies = [
+    "httpx[http2]>=0.28,<1",
+    "mcp>=1.26,<2",
     "portalocker>=2.10,<4",
     "pydantic>=2.10,<3",
     "ruamel.yaml>=0.18,<0.19",

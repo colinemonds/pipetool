@@ -1,5 +1,6 @@
 """Checkout-local journal for external generation and interrupted downloads."""
 
+import asyncio
 from contextlib import nullcontext
 from pathlib import Path
 import re
@@ -16,11 +17,12 @@ from core.store import (
     fingerprint, read_json, verified_copy, write_json,
 )
 from generators.codex import Codex
+from generators import studio_mcp
 from generators.tripo import ProviderFailed, ProviderUnavailable, SubmissionUncertain, Tripo
 from processors.formats import valid_output
 
 
-EXTERNAL = {"tripo": "tripo", "astra": "codex", "imagegen": "codex"}
+EXTERNAL = {"tripo": "tripo", "tripo.studio": "tripo_studio", "astra": "codex", "imagegen": "codex"}
 ACTIVE = {"prepared", "submitting", "submitted", "downloaded", "uncertain"}
 JOB_STATES = ACTIVE | {"failed", "recorded", "abandoned"}
 
@@ -29,11 +31,16 @@ def remote_id(value) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value) is not None
 
 
+def active_job(job: dict, fp: str) -> bool:
+    return job["state"] in ACTIVE and (job["state"] != "prepared" or job["fingerprint"] == fp)
+
+
 class Jobs:
     def __init__(self, store: Store, providers: ProviderConfig = ProviderConfig()):
         self.store = store
         self.providers = providers
         self.root = confined(store.paths.cache_root, "jobs/providers")
+        self.studio_auth = confined(store.paths.cache_root, "auth/tripo-studio")
 
     def directory(self, key: Key) -> Path:
         return confined(self.root, f"{asset_id(key.asset)}/{identifier(key.step)}")
@@ -49,7 +56,7 @@ class Jobs:
                 or data.get("state") not in JOB_STATES
                 or data.get("request_id") != path.parent.name
                 or not re.fullmatch(r"[a-f0-9-]{36}", path.parent.name)
-                or data.get("provider") not in {"tripo", "codex"}
+                or data.get("provider") not in EXTERNAL.values()
                 or any(not isinstance(data.get(field), str) for field in (
                     "asset", "step", "fingerprint", "created_at", "processor",
                 ))
@@ -83,11 +90,18 @@ class Jobs:
                 if job["state"] not in ACTIVE:
                     raise ConfigError("provider job is no longer active")
                 if task is not None:
-                    if job["provider"] != "tripo" or job["state"] not in {"submitting", "uncertain"}:
+                    if job["provider"] not in {"tripo", "tripo_studio"} or job["state"] not in {"submitting", "uncertain"}:
                         raise ConfigError("only an uncertain Tripo submission can attach a task ID")
                     if not remote_id(task):
                         raise ConfigError("invalid Tripo task ID")
-                    self.transition(path, job, "submitted", remote_id=task)
+                    if job.get("studio_export_key"):
+                        if job.get("studio_export_task_id") or job.get("studio_export_id"):
+                            raise ConfigError("this Studio export already has a remote ID")
+                        self.transition(path, job, "submitted", studio_export_task_id=task)
+                    elif job.get("remote_id"):
+                        raise ConfigError("this job already has a remote ID")
+                    else:
+                        self.transition(path, job, "submitted", remote_id=task)
                 elif recovered is not None:
                     if job["provider"] != "codex" or job["state"] not in {
                         "submitting", "submitted", "uncertain",
@@ -125,11 +139,10 @@ class Jobs:
     def _execute(self, key, descriptor, inputs, force, offline, referenced, run_id, wait):
         fp = fingerprint(descriptor.model_dump())
         entries = self.entries(key)
-        active = [(path, job) for path, job in entries if job["state"] in ACTIVE]
-        for path, job in tuple(active):
+        for path, job in entries:
             if job["state"] == "prepared" and job["fingerprint"] != fp and not offline:
                 self.transition(path, job, "abandoned")
-        active = [(path, job) for path, job in active if job["state"] in ACTIVE]
+        active = [(path, job) for path, job in entries if active_job(job, fp)]
         if len(active) > 1:
             raise BlockedError("multiple active provider jobs need reconciliation")
         if active:
@@ -160,9 +173,9 @@ class Jobs:
                 "provider": EXTERNAL[descriptor.processor], "forced": force, "created_at": timestamp(),
             }
             self.transition(path, job, "prepared")
-        if job["state"] == "submitting":
+        if job["state"] == "submitting" and job["provider"] != "tripo_studio":
             self.transition(path, job, "uncertain")
-        if job["state"] == "uncertain":
+        if job["state"] == "uncertain" and job["provider"] != "tripo_studio":
             raise BlockedError(f"provider job {job['request_id']} needs reconciliation")
         output = confined(path.parent, f"outputs/{descriptor.outputs['main']}")
         if job["state"] != "downloaded":
@@ -203,6 +216,16 @@ class Jobs:
                     self.acknowledge(path, job, task)
                 with atomic_file(target) as staged_download:
                     usage = client.retrieve(job["remote_id"], staged_download)
+            elif provider == "tripo_studio":
+                reference = (
+                    self.stage(path.parent, inputs, provider)["main"]
+                    if job["state"] == "prepared" else None
+                )
+                with atomic_file(target) as staged_download:
+                    usage = asyncio.run(studio_mcp.run(
+                        self.studio_auth, job, reference, staged_download, descriptor.settings,
+                        lambda state, **fields: self.transition(path, job, state, **fields),
+                    ))
             else:
                 if job["state"] == "submitted":
                     raise SubmissionUncertain("interrupted Codex session has no confirmed output")
@@ -227,7 +250,7 @@ class Jobs:
             item = File.read(target)
             self.transition(path, job, "downloaded", usage=usage, output_sha256=item.digest, output_size=item.size)
         except ProviderUnavailable as error:
-            if job["state"] == "submitting":
+            if job["state"] == "submitting" and provider != "tripo_studio":
                 # A known local preflight failure or explicit transient rejection is safe to retry.
                 self.transition(path, job, "prepared")
             raise BlockedError(str(error)) from error

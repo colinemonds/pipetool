@@ -11,8 +11,8 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from core import checks
-from core.config import ConfigError, Graph, Key, Node, OutputRef, confined, load_graph
-from core.jobs import EXTERNAL, Jobs
+from core.config import PROCESSORS, ConfigError, Graph, Key, Node, OutputRef, confined, load_graph
+from core.jobs import EXTERNAL, Jobs, active_job
 from core.overrides import Overrides, candidate_entry, files_for_result, output_hashes
 from core.provider_config import ProviderConfig
 from core.state import apply_updates, lock_path, pending_candidates, prepare_updates, read_lock, review_decision
@@ -21,7 +21,7 @@ from core.store import (
     fingerprint, hash_file, read_json, verified_copy, write_json,
 )
 from processors import local
-from generators import codex, tripo
+from generators import codex, studio_mcp, tripo
 from processors import formats
 
 READY = {"source", "alias", "current", "reuse", "restore", "built"}
@@ -127,7 +127,7 @@ class Runner:
         if self.journal_path(node).exists() or self.overrides.journal(node).exists():
             return Action("blocked", "an interrupted operation needs a build to resume")
         settings = self.graph.resolve(node)
-        processor = local.PROCESSORS.get(node.processor)
+        processor = PROCESSORS.get(node.processor)
         if settings.get("ports") and node.processor in {"fixture.write", "fixture.generate"}:
             if settings["ports"].keys() - node.outputs.keys():
                 raise ConfigError(f"{node.processor} settings name an undeclared output")
@@ -175,7 +175,7 @@ class Runner:
             return Action("blocked", f"processor {node.processor} is unavailable", changes)
         if external:
             self.check_provider_contract(node, settings, inputs)
-            script = tripo if node.processor == "tripo" else codex
+            script = {"tripo": tripo, "tripo.studio": studio_mcp}.get(node.processor, codex)
             dependencies = {
                 "processor_script": hash_file(Path(script.__file__))[0],
                 "file_formats": hash_file(Path(formats.__file__))[0],
@@ -201,7 +201,7 @@ class Runner:
             return prepared
         fp, selected = prepared.fingerprint, prepared.selected
         missing = self.generated_missing(node, selected)
-        generative = local.PROCESSORS[node.processor].generative
+        generative = PROCESSORS[node.processor].generative
         decisions = {
             entry["candidate"]: entry for entry in prepared.lock.get("decisions", [])
             if entry.get("step") == node.key.step and entry.get("fingerprint") == fp
@@ -301,12 +301,13 @@ class Runner:
         )
         if connection is None:
             if node.processor in EXTERNAL:
-                active = [job for _, job in self.jobs.entries(node.key) if job["state"] in {
-                    "prepared", "submitting", "submitted", "downloaded", "uncertain",
-                }]
+                active = [job for _, job in self.jobs.entries(node.key) if active_job(job, fp)]
                 if active:
                     job = active[-1]
-                    resumable = job["fingerprint"] == fp and job["state"] in {"prepared", "submitted", "downloaded"}
+                    states = {"prepared", "submitted", "downloaded"}
+                    if job["provider"] == "tripo_studio":
+                        states.update({"submitting", "uncertain"})
+                    resumable = job["fingerprint"] == fp and job["state"] in states
                     reason = f"provider job {job['request_id']} is {job['state']}"
                     return Action("build" if resumable else "blocked", reason, prepared.changes, fp=fp)
             return Action("build", reason, prepared.changes, fp=fp)
@@ -324,7 +325,7 @@ class Runner:
         suffix = Path(node.outputs["main"]).suffix.lower()
         if set(node.outputs) != {"main"}:
             raise ConfigError(f"{node.key}: provider requires a single main output")
-        if node.processor == "tripo" and (set(inputs) != {"main"} or suffix != ".glb"):
+        if node.processor in {"tripo", "tripo.studio"} and (set(inputs) != {"main"} or suffix != ".glb"):
             raise ConfigError(f"{node.key}: Tripo requires a main image input and GLB output")
         if node.processor == "imagegen" and (suffix != ".png" or not settings["prompt"].strip()):
             raise ConfigError(f"{node.key}: image generation requires a prompt and PNG output")

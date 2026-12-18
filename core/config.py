@@ -15,10 +15,15 @@ from ruamel.yaml.tokens import AliasToken, AnchorToken, TagToken
 
 from core.paths import WorkspacePaths
 from generators.codex import AstraSettings, ImageSettings
+from generators.studio_mcp import StudioSettings
 from generators.tripo import TripoSettings
-from processors.local import PROCESSORS
+from processors.local import PROCESSORS as LOCAL_PROCESSORS, Processor
 
-PROVIDER_SETTINGS = {"imagegen": ImageSettings, "astra": AstraSettings, "tripo": TripoSettings}
+PROCESSORS = LOCAL_PROCESSORS | {"tripo.studio": Processor(generative=True)}
+PROVIDER_SETTINGS = {
+    "imagegen": ImageSettings, "astra": AstraSettings,
+    "tripo": TripoSettings, "tripo.studio": StudioSettings,
+}
 
 
 class ConfigError(ValueError):

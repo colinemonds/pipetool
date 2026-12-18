@@ -1,6 +1,7 @@
 """Parse CLI requests and render pipeline reports."""
 
 import argparse
+import asyncio
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 import json
@@ -18,6 +19,8 @@ from core.provider_config import ProviderConfig
 from core.release import Releases
 from core.review import Review
 from core.store import ArtifactError, BlockedError, RestoreRequired, Store
+from generators import studio_mcp
+from generators.tripo import ProviderUnavailable
 
 
 REVIEW_COMMANDS = {"regenerate", "review", "approve", "reject", "edit", "conflicts", "resolve", "revert"}
@@ -43,6 +46,8 @@ class Request:
     task: str | None
     recovered: Path | None
     config: Path | None
+    studio_command: str | None
+    print_url: bool
 
 
 class Parser(argparse.ArgumentParser):
@@ -74,12 +79,26 @@ def parse(argv: list[str]) -> Request:
         ("restore", "materialize an accepted release from versioned artifacts"),
         ("jobs", "show provider jobs recorded by this checkout"),
         ("reconcile", "record the verified outcome of an interrupted provider job"),
+        ("studio", "authorize or inspect the Tripo Studio MCP connection"),
         ("cache", "manage the derived index"),
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         command.add_argument("--config", type=Path, default=argparse.SUPPRESS)
-        if name == "cache":
+        if name == "studio":
+            studio_commands = command.add_subparsers(dest="studio_command", required=True)
+            for operation, description in (
+                ("login", "authorize Tripo Studio in the browser"),
+                ("tools", "list the connected Studio tools without submitting work"),
+            ):
+                option = studio_commands.add_parser(operation, help=description)
+                option.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+                option.add_argument("--config", type=Path, default=argparse.SUPPRESS)
+                if operation == "login":
+                    option.add_argument(
+                        "--print-url", action="store_true", help="print the authorization URL and wait for sign-in",
+                    )
+        elif name == "cache":
             cache_commands = command.add_subparsers(dest="cache_command", required=True)
             rebuild = cache_commands.add_parser("rebuild", help="verify manifests and replace the index")
             rebuild.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
@@ -138,6 +157,8 @@ def parse(argv: list[str]) -> Request:
         getattr(args, "offline", False), getattr(args, "job", None), getattr(args, "task", None),
         getattr(args, "recovered", None),
         args.config,
+        getattr(args, "studio_command", None),
+        getattr(args, "print_url", False),
     )
 
 
@@ -329,6 +350,23 @@ def run(request: Request, paths: WorkspacePaths, report: dict) -> int:
     confined(paths.repo_root, "pipeline")
     confined(paths.repo_root, "pipetool/.cache")
     providers = ProviderConfig.load(request.config)
+    if request.command == "studio":
+        jobs = Jobs(Store(paths))
+        try:
+            report["studio"] = asyncio.run(
+                studio_mcp.catalogue(
+                    jobs.studio_auth, login=request.studio_command == "login", print_url=request.print_url,
+                )
+            )
+        except ProviderUnavailable as error:
+            raise BlockedError(str(error)) from error
+        if report["studio"]["missing_tools"]:
+            report["issues"].append({
+                "kind": "blocked",
+                "message": "Tripo Studio is missing required tools: " + ", ".join(report["studio"]["missing_tools"]),
+            })
+            return 3
+        return 0
     lock = workspace_lock(paths) if request.command in WRITE_COMMANDS else None
 
     @contextmanager
@@ -398,6 +436,10 @@ def render(report: dict, *, as_json: bool, dot: bool = False) -> None:
         print("Dependents: " + (", ".join(report["dependents"]) or "(none)"))
     if "indexed_results" in report:
         print(f"Indexed results: {report['indexed_results']}")
+    if "studio" in report:
+        print("Tripo Studio tools:")
+        for tool in report["studio"]["tools"]:
+            print(f"  {tool}")
     for job in report.get("jobs", []):
         remote = f" ({job['remote_id']})" if job.get("remote_id") else ""
         print(f"{job['asset']}:{job['step']} {job['request_id']} {job['provider']} {job['state']}{remote}")
@@ -482,7 +524,8 @@ def main(repo_root: Path, argv: list[str] | None = None) -> int:
         finish(report, 2)
         render(report, as_json="--json" in arguments)
         return 2
-    command = f"cache {request.cache_command}" if request.cache_command else request.command
+    subcommand = request.cache_command or request.studio_command
+    command = f"{request.command} {subcommand}" if subcommand else request.command
     report = report_for(command, request.targets)
     try:
         code = run(request, WorkspacePaths(repo_root=repo_root.resolve()), report)

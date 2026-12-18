@@ -1,0 +1,175 @@
+"""Direct OAuth and Streamable HTTP transport for Tripo Studio."""
+
+from asyncio import to_thread
+from contextlib import asynccontextmanager, contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+import sys
+import time
+from urllib.parse import parse_qs, urlsplit
+import webbrowser
+
+import httpx
+from mcp import ClientSession
+from mcp.client.auth import OAuthClientProvider
+from mcp.client.auth.exceptions import OAuthFlowError
+from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
+from mcp.shared.exceptions import McpError
+import portalocker
+from pydantic import ValidationError
+
+from generators.tripo import ProviderFailed, ProviderUnavailable, SubmissionUncertain
+
+ENDPOINT = "https://msapi.tripo3d.ai/mcp"
+OAUTH_HOSTS = {"msapi.tripo3d.ai", "oauth.tripo3d.ai"}
+CALLBACK_PORT = 8717
+CALLBACK_PATH = "/oauth/callback"
+
+
+class StudioTokens:
+    def __init__(self, path: Path):
+        self.path = path
+
+    def read(self, filename, model):
+        try:
+            return model.model_validate_json((self.path / filename).read_bytes())
+        except FileNotFoundError:
+            return None
+        except (OSError, ValidationError):
+            raise ProviderUnavailable("Studio authorization data is unreadable") from None
+
+    def write(self, filename, data):
+        from core.store import atomic_file
+
+        with atomic_file(self.path / filename) as temporary:
+            temporary.write_bytes(data.model_dump_json(exclude_none=True).encode("utf-8"))
+
+    async def get_tokens(self):
+        return self.read("tokens.json", OAuthToken)
+
+    async def set_tokens(self, tokens):
+        self.write("tokens.json", tokens)
+
+    async def get_client_info(self):
+        return self.read("client.json", OAuthClientInformationFull)
+
+    async def set_client_info(self, client_info):
+        self.write("client.json", client_info)
+
+
+class OAuthCallback:
+    def __init__(self, *, print_url: bool = False):
+        self.print_url = print_url
+        self.server = None
+        self.result = None
+
+    async def open(self, url: str) -> None:
+        callback = self
+        parts = urlsplit(url)
+        if parts.scheme != "https" or parts.hostname != "oauth.tripo3d.ai" or parts.port not in (None, 443):
+            raise ProviderUnavailable("Studio sent an unexpected authorization address")
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                parts = urlsplit(self.path)
+                if parts.path != CALLBACK_PATH:
+                    self.send_error(404)
+                    return
+                query = parse_qs(parts.query)
+                callback.result = (query.get("code", [None])[0], query.get("state", [None])[0])
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"Return to pipetool to see the Tripo Studio sign-in result.")
+
+        try:
+            self.server = HTTPServer(("127.0.0.1", CALLBACK_PORT), Handler)
+        except OSError:
+            raise ProviderUnavailable(f"could not listen on local OAuth port {CALLBACK_PORT}") from None
+        self.server.timeout = 1
+        if self.print_url:
+            print(f"Open this URL in your browser and leave pipetool running:\n{url}", file=sys.stderr, flush=True)
+        elif not await to_thread(webbrowser.open, url):
+            raise ProviderUnavailable("could not open a browser for Tripo Studio sign-in; use studio login --print-url")
+
+    async def receive(self) -> tuple[str, str]:
+        deadline = time.monotonic() + 180
+        while self.result is None and time.monotonic() < deadline:
+            await to_thread(self.server.handle_request)
+        if self.result is None or not all(self.result):
+            raise ProviderUnavailable("Tripo Studio browser sign-in did not complete")
+        return self.result
+
+    def close(self):
+        if self.server is not None:
+            self.server.server_close()
+
+
+@contextmanager
+def credentials_lock(path: Path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = portalocker.Lock(path / "oauth.lock", mode="a", timeout=0)
+    try:
+        lock.acquire()
+    except portalocker.exceptions.LockException:
+        raise ProviderUnavailable("another invocation is using this checkout's Tripo Studio authorization") from None
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+async def official_oauth_host(request: httpx.Request) -> None:
+    url = request.url
+    if url.scheme != "https" or url.host not in OAUTH_HOSTS or url.port not in (None, 443):
+        raise ProviderUnavailable("Tripo Studio OAuth attempted to reach an unexpected origin")
+
+
+def nested_error(error: Exception):
+    if isinstance(error, ExceptionGroup):
+        for inner in error.exceptions:
+            found = nested_error(inner)
+            if found:
+                return found
+    if isinstance(error, (ProviderUnavailable, ProviderFailed, SubmissionUncertain)):
+        return error
+    return None
+
+
+@asynccontextmanager
+async def connect(path: Path, *, login: bool = False, print_url: bool = False):
+    callback = OAuthCallback(print_url=print_url)
+    storage = StudioTokens(path)
+    with credentials_lock(path):
+        if not login and (await storage.get_tokens() is None or await storage.get_client_info() is None):
+            raise ProviderUnavailable("run studio login to authorize Tripo Studio")
+        metadata = OAuthClientMetadata(
+            client_name="pipetool",
+            redirect_uris=[f"http://127.0.0.1:{CALLBACK_PORT}{CALLBACK_PATH}"],
+            token_endpoint_auth_method="none",
+            scope="openid offline_access asset:read asset:download asset:upload asset:create task:read",
+        )
+        auth = OAuthClientProvider(
+            ENDPOINT, metadata, storage,
+            redirect_handler=callback.open if login else None,
+            callback_handler=callback.receive if login else None,
+        )
+        try:
+            async with httpx.AsyncClient(
+                auth=auth, timeout=30, event_hooks={"request": [official_oauth_host]},
+            ) as http:
+                async with streamable_http_client(ENDPOINT, http_client=http) as (read, write, _):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        yield session
+        except (httpx.HTTPError, McpError, OAuthFlowError, TimeoutError, ExceptionGroup) as error:
+            specific = nested_error(error)
+            if specific:
+                raise specific from None
+            raise ProviderUnavailable("Tripo Studio connection failed; check the network or run studio login") from None
+        finally:
+            callback.close()
