@@ -60,12 +60,14 @@ Select the operation with `uses` in the recipe. All Studio processors share the 
 
 | `uses` | Input ports | `main` output | Settings |
 | --- | --- | --- | --- |
-| `tripo.studio.smart_mesh` | `main` PNG or JPEG | `.glb` | `face_limit` defaults to 5000. `quad` and `texture` default to `false`. |
+| `tripo.studio.smart_mesh` | `main` PNG or JPEG, or no ports with `settings.prompt` | `.glb` | `face_limit` defaults to 5000. `quad` and `texture` default to `false`. Use `model: Nexus-v2.0-20260801` for P2.0. |
 | `tripo.studio.low_poly` | `main` GLB | `.glb` | `face_limit` defaults to 10000. `quad` and `do_bake` default to `false`. |
 | `tripo.studio.rig` | `main` GLB | Skinned `.glb` | `topology` defaults to `biped` and `spec` to `mixamo`. |
 | `tripo.studio.text_to_motion` | None | `.motion` | `segments` requires one to five entries, each with a `prompt` and `duration_seconds` from 1 through 10. |
 | `tripo.studio.retarget` | Rigged GLB on `main` and approved Studio motion on `motion` | Skinned `.glb` with embedded animation | To use a Studio preset, put its exact `preset:` ID in `settings.preset` and supply only `main`. |
 | `tripo.studio.uv_unwrap` | `main` GLB | `.glb` with UVs | No settings. |
+| `tripo.studio.segment` | `main` GLB | Segmented `.glb` | `segmentation_granularity` is `simple`, `balanced` (default), or `detailed`. Studio MCP accepts a granularity setting for segmentation. |
+| `tripo.studio.texture` | `main` GLB | Textured `.glb` | `prompt` supplies text guidance. `texture_quality` defaults to `standard` (2K), and `delight` defaults to `false`. |
 
 For example, connect a rig and a generated clip in the recipe's `steps` mapping.
 
