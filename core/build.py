@@ -22,7 +22,8 @@ from core.store import (
 )
 from processors import local
 from generators import codex, studio_mcp, studio_operations, tripo
-from processors import formats
+from processors import blender, formats
+from validators import contract as validation_contract, gltf, native, report as validation_report
 
 READY = {"source", "alias", "current", "reuse", "restore", "built"}
 ISSUE_CODES = {"failed": 4, "invalid": 2, "blocked": 3}
@@ -83,16 +84,67 @@ class Runner:
     ):
         self.graph = graph
         self.store = Store(graph.paths)
-        self.overrides = Overrides(self.store)
+        self.overrides = Overrides(self.store, receipts=self.receipts)
         self.jobs = Jobs(self.store, providers)
+        self.providers = providers
         self.offline = offline
         self.remote_wait = remote_wait
         self.run_id = str(uuid4())
         self.actions: dict[Key, Action] = {}
+        self.morph_reports: dict[tuple[str, str], dict] = {}
 
     @cached_property
     def script_hash(self) -> str:
         return hash_file(Path(local.__file__))[0]
+
+    @cached_property
+    def blender_version(self) -> str | blender.BlenderUnavailable:
+        try:
+            return blender.version(self.providers.blender_executable)
+        except blender.BlenderUnavailable as error:
+            return error
+
+    @cached_property
+    def validation_dependencies(self) -> dict[str, str]:
+        return {
+            "gltf_reader": hash_file(Path(gltf.__file__))[0],
+            "report_writer": hash_file(Path(validation_report.__file__))[0],
+            "validation_schema": hash_file(Path(validation_contract.__file__))[0],
+        }
+
+    @cached_property
+    def blender_validation_dependencies(self) -> dict[str, str]:
+        return self.validation_dependencies | {
+            "blender_checks": hash_file(blender.VALIDATION_SCRIPT)[0],
+            "blender_models": hash_file(blender.EXPORT_SCRIPT)[0],
+            "blender_geometry": hash_file(blender.PROCESS_SCRIPT)[0],
+            "blender_driver": hash_file(Path(blender.__file__))[0],
+        }
+
+    def require_blender(self) -> str:
+        if isinstance(self.blender_version, blender.BlenderUnavailable):
+            raise BlockedError(f"Blender unavailable: {self.blender_version}")
+        return self.blender_version
+
+    def inspect_morph(self, main: File, variant: File) -> tuple[dict, dict]:
+        dependencies = self.blender_validation_dependencies | {"blender": self.require_blender()}
+        key = (main.digest, variant.digest)
+        if key not in self.morph_reports:
+            scratch = confined(self.graph.paths.cache_root, "tmp")
+            scratch.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=scratch) as temporary:
+                root = Path(temporary)
+                inputs = {}
+                for port, item in {"main": main, "variant": variant}.items():
+                    inputs[port] = root / port
+                    verified_copy(item.path, inputs[port], (item.digest, item.size))
+                output = root / "morph.json"
+                blender.run("morph_compatible", inputs, {}, {"main": output}, self.providers.blender_executable)
+                self.morph_reports[key] = checks.read_report(output)
+        return self.morph_reports[key], dependencies
+
+    def receipts(self, names, inputs, outputs):
+        return checks.receipts(names, inputs, outputs, morph=self.inspect_morph)
 
     def process(
         self, scope: set[Key], *, connection: sqlite3.Connection | None = None,
@@ -114,6 +166,8 @@ class Runner:
                 action = Action("blocked", str(error))
             except (ConfigError, ValidationError) as error:
                 action = Action("invalid", str(error))
+            except checks.FailedChecks as error:
+                action = Action("failed", str(error), receipts=error.reports)
             except (ArtifactError, OSError, ValueError, sqlite3.Error) as error:
                 action = Action("failed", str(error))
             self.actions[key] = action
@@ -163,9 +217,11 @@ class Runner:
             return Action(
                 "blocked", "unavailable checks: " + ", ".join(sorted(unavailable_checks)), changes
             )
+        if "morph_compatible" in node.checks:
+            self.require_blender()
         if node.processor in ("source", "alias"):
-            outputs = {"main": inputs["main"]}
-            reports = checks.receipts(node.checks, inputs, outputs)
+            outputs = {"main": inputs.get("source", inputs["main"])}
+            reports = self.receipts(node.checks, inputs, outputs)
             checks.require_pass(reports)
             return Action(
                 node.processor, "using input bytes directly", changes, outputs,
@@ -173,6 +229,7 @@ class Runner:
             )
         external = node.processor in EXTERNAL
         studio_sources = {}
+        tools = {}
         if processor.run is None and not external:
             return Action("blocked", f"processor {node.processor} is unavailable", changes)
         if external:
@@ -189,12 +246,25 @@ class Runner:
                 dependencies["studio_tools"] = hash_file(Path(studio_mcp.__file__))[0]
                 if studio_sources:
                     dependencies["studio_sources"] = fingerprint(studio_sources)
+        elif node.processor in blender.OPERATIONS:
+            tools = {"blender": self.require_blender()}
+            dependencies = {
+                "processor_script": hash_file(Path(blender.__file__))[0],
+                "blender_script": hash_file(blender.EXPORT_SCRIPT)[0],
+                "file_formats": hash_file(Path(formats.__file__))[0],
+            }
+            if node.processor != "blender.export":
+                dependencies["blender_operation"] = hash_file(blender.PROCESS_SCRIPT)[0]
+            if node.processor in validation_contract.BLENDER:
+                dependencies |= self.blender_validation_dependencies
+        elif node.processor in validation_contract.NATIVE:
+            dependencies = self.validation_dependencies | {"processor_script": hash_file(Path(native.__file__))[0]}
         else:
             dependencies = {"processor_script": self.script_hash}
         descriptor = Descriptor(
             version=1, processor=node.processor, revision=processor.revision, settings=settings,
             inputs={port: item.digest for port, item in inputs.items()}, outputs=node.outputs,
-            dependencies=dependencies,
+            dependencies=dependencies, tools=tools,
         )
         fp = fingerprint(descriptor.model_dump())
         return Prepared(descriptor, fp, inputs, changes, lock, selected, studio_sources)
@@ -272,7 +342,7 @@ class Runner:
         if pending:
             reports = [
                 report for entry in pending if entry.get("candidate") in by_id
-                for report in checks.receipts(
+                for report in self.receipts(
                     node.checks, prepared.inputs, files_for_result(self.store, by_id[entry["candidate"]])
                 )
             ]
@@ -396,7 +466,7 @@ class Runner:
         updated = graph.nodes.get(node.key)
         if updated is None or updated.checks != node.checks or updated.approval != node.approval:
             raise BlockedError("recipe changed during the provider job; review the new plan")
-        verify = Runner(graph, offline=True)
+        verify = Runner(graph, offline=True, providers=self.providers)
         verify.process(graph.ancestors(updated.dependencies), validate=True)
         current = verify.prepare(updated)
         if (
@@ -412,9 +482,13 @@ class Runner:
         *, select: bool = False, status: str = "complete", candidates: list[str] | None = None,
     ) -> Action:
         generated = files_for_result(self.store, result)
-        generated_reports = checks.receipts(node.checks, prepared.inputs, generated)
+        generated_reports = self.receipts(node.checks, prepared.inputs, generated)
         checks.require_pass(generated_reports)
         outputs, conflicts = self.overrides.scan(node, result.descriptor.outputs, generated)
+        reports = generated_reports
+        if not conflicts and outputs != generated:
+            reports = self.receipts(node.checks, prepared.inputs, outputs)
+            checks.require_pass(reports)
         if select:
             if conflicts:
                 self.store.persist_result(result)
@@ -433,8 +507,6 @@ class Runner:
         if conflicts:
             names = ", ".join(conflict["file"] for conflict in conflicts)
             return Action("blocked", f"manual base conflict: {names}", prepared.changes, fp=result.fingerprint)
-        reports = checks.receipts(node.checks, prepared.inputs, outputs)
-        checks.require_pass(reports)
         return Action(
             action, reason, prepared.changes, outputs, result.fingerprint, result, prepared.inputs,
             reports, candidates or [],
@@ -444,7 +516,7 @@ class Runner:
         self, node: Node, prepared: Prepared, result: Result, *, forced: bool = False,
     ) -> Action:
         self.store.persist_result(result)
-        reports = checks.receipts(node.checks, prepared.inputs, files_for_result(self.store, result))
+        reports = self.receipts(node.checks, prepared.inputs, files_for_result(self.store, result))
         lock = read_lock(node)
         pending = lock.setdefault("pending", [])
         if not any(item["candidate"] == result.result_id for item in pending):
@@ -528,7 +600,12 @@ class Runner:
             }
             for path in staged_outputs.values():
                 path.parent.mkdir(parents=True, exist_ok=True)
-            processor.run(staged_inputs, descriptor.settings, staged_outputs)
+            if node.processor in blender.OPERATIONS:
+                processor.run(node.processor, staged_inputs, descriptor.settings, staged_outputs, self.providers.blender_executable)
+            elif node.processor in validation_contract.NATIVE:
+                processor.run(node.processor, staged_inputs, descriptor.settings, staged_outputs)
+            else:
+                processor.run(staged_inputs, descriptor.settings, staged_outputs)
             outputs = {port: File.read(path) for port, path in staged_outputs.items()}
             if not processor.generative:
                 previous = self.store.find(prepared.fingerprint)

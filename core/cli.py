@@ -260,7 +260,7 @@ def publish(runner: Runner, targets: tuple[str, ...], report: dict) -> None:
     verified = None
     if ready:
         try:
-            verified = Runner(load_graph(graph.paths))
+            verified = Runner(load_graph(graph.paths), providers=runner.providers)
             verified.process(verified.graph.scope(ready), validate=True)
         except (ConfigError, KeyError) as error:
             report["issues"].append(issue("", BlockedError(f"workspace changed during build: {error}")))

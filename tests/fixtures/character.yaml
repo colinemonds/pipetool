@@ -27,15 +27,16 @@ steps:
         step: model
         output: main
     outputs:
-      main: model.blend
+      main: model.glb
   rigging:
-    uses: tripo.rig
+    uses: tripo.studio.rig
+    settings:
+      topology: biped
+      spec: mixamo
     inputs:
       main:
         step: processing
         output: main
-      skeleton:
-        file: skeleton.json
     outputs:
       main: rig.glb
     checks:

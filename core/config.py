@@ -18,7 +18,9 @@ from generators.codex import AstraSettings, ImageSettings
 from generators.studio_mcp import StudioSettings
 from generators.studio_operations import SCHEMAS as STUDIO_OPERATIONS
 from generators.tripo import TripoSettings
+from processors import blender
 from processors.local import PROCESSORS as LOCAL_PROCESSORS, Processor
+from validators.contract import NATIVE as NATIVE_VALIDATORS, REPORT_PROCESSORS
 
 PROCESSORS = LOCAL_PROCESSORS | {
     name: Processor(generative=True) for name in ("tripo.studio", *STUDIO_OPERATIONS)
@@ -368,20 +370,29 @@ def compile_node(directory: Path, key: Key, step: Step, override: Override | Non
         if len(step.outputs) != 1:
             raise ConfigError("a file source requires exactly one output")
         processor = "source"
-        inputs = {"main": confined(directory, override.file)}
+        source = confined(directory, override.file)
+        if "morph_compatible" in step.checks:
+            if "main" not in inputs:
+                raise ConfigError("a morph source requires a main base input")
+            inputs = {"main": inputs["main"], "source": source}
+        else:
+            inputs = {"main": source}
         approval = "automatic"
     elif step.optional and override is None:
         if set(inputs) != {"main"} or len(step.outputs) != 1:
             raise ConfigError("an optional alias requires a single main input and output")
         processor = "alias"
         approval = "automatic"
+    checks = tuple(step.checks)
+    if step.uses in REPORT_PROCESSORS and "validation_report" not in checks:
+        checks += ("validation_report",)
     return Node(
         key, directory, processor, inputs, step.outputs,
         tuple(Key(key.asset, name) for name in step.requires),
         {"recipe": step.settings, "asset": override.settings if override else {}},
         (override.preset if override and override.preset else step.preset),
         approval or step.approval or ("manual" if PROCESSORS[step.uses].generative else "automatic"),
-        () if processor == "alias" else tuple(step.checks),
+        () if processor == "alias" else checks,
     )
 
 
@@ -401,6 +412,7 @@ def load_graph(paths: WorkspacePaths) -> Graph:
                 )
         except (ConfigError, ValidationError) as error:
             raise ConfigError(f"{file}: {error}") from error
+    contracts = blender.OPERATIONS | NATIVE_VALIDATORS
     for node in nodes.values():
         for port, binding in node.inputs.items():
             if isinstance(binding, OutputRef):
@@ -411,6 +423,13 @@ def load_graph(paths: WorkspacePaths) -> Graph:
             required = PROCESSORS[node.processor].inputs
             if set(node.inputs) != required:
                 raise ConfigError(f"{node.key}: expected inputs {', '.join(sorted(required)) or '(none)'}")
+        if node.processor in contracts:
+            _, required, optional, extensions = contracts[node.processor]
+            if required - node.inputs.keys() or node.inputs.keys() - (required | optional):
+                allowed = ", ".join(sorted(required | optional))
+                raise ConfigError(f"{node.key}: expected inputs {', '.join(sorted(required))}; allowed: {allowed}")
+            if set(node.outputs) != {"main"} or Path(node.outputs["main"]).suffix.lower() not in extensions:
+                raise ConfigError(f"{node.key}: expected a single main output ({', '.join(sorted(extensions))})")
         for filename in node.outputs.values():
             confined(node.directory, f"{node.key.step}/generated/{filename}")
     sorter = TopologicalSorter({key: sorted(nodes[key].dependencies) for key in sorted(nodes)})

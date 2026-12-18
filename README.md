@@ -63,6 +63,74 @@ The dashboard shows build and provider job status, previews images, and lets you
 
 Use `status`, `explain ASSET`, and `dependents ASSET` to inspect work. Use `edit ASSET --step STEP` to start a tracked manual edit, `conflicts` to find edits whose bases changed, and `restore ASSET --offline` to recover a published release from versioned artifacts. Add `--json` for structured output or run `pipeline.py --help` for the full command list.
 
+## Export a GLB with Blender
+
+Install Blender with its bundled glTF importer and exporter. Pipetool looks for `blender` on `PATH`. Set `BLENDER_EXECUTABLE` in `.pipetool.config` to select a different Blender installation.
+
+Add a step like this under `steps` and include `export` in the recipe's targets.
+
+```yaml
+  export:
+    uses: blender.export
+    inputs:
+      main: {file: model.blend}
+    settings: {format: glb}
+    outputs: {main: model.glb}
+    checks: [glb_readable]
+```
+
+`main` accepts a Blender file or a self-contained GLB with mesh geometry. For Blender files, pack textures, make linked data local, and author one Blender unit per meter. Pipetool exports the active scene with materials, skins, morph targets and animation supported by Blender's glTF exporter.
+
+Optional `lod` and `collision` inputs accept a single-scene Blender file or a self-contained GLB. Each is grouped under a node with a matching `pipetool_role` glTF extra for the game importer. Optional `materials` accepts a Blender file containing material datablocks. Names in that file replace matching material slots on the main model and LODs.
+
+Run `build ASSET --offline` to export. The fingerprint includes the Blender build and export scripts, so an unchanged second build reuses the result.
+
+## Process assets with Blender
+
+The local Blender processors use the same executable setting as export. Their inputs are self-contained files, with Blender image textures packed and linked data made local. All stages run during offline builds.
+
+| Processor | Inputs | Main output | Settings and behavior |
+| --- | --- | --- | --- |
+| `blender.cleanup` | `main` Blender or GLB | `.blend` or `.glb` | Removes loose geometry from unskinned meshes and normalizes units to meters. Optional `length` sets the longest dimension in meters. `pivot` defaults to `original` and also accepts `center` or `grip`. The grip pivot needs an Empty named `grip`. Optional `merge_distance` welds static vertices in source Blender units. |
+| `blender.lod` | `main` static Blender or GLB | `.blend` | `levels` is a descending list of total triangle budgets, defaulting to `[15000, 7500, 2500]`. Each level is grouped under a named Empty. |
+| `blender.collision` | `main` Blender or GLB | `.glb` | `type: convex_hull` builds one hull around the evaluated mesh geometry. |
+| `blender.materials` | `main` Blender or GLB | `.blend` | Saves used materials under their source names for export. Optional `roughness` and `metallic` values between 0 and 1 replace the corresponding values and shader input links. |
+| `blender.character` | `main` rigged Blender or GLB, `body` and `face` Blender files, optional `armor` Blender or GLB | `.blend` | Builds `muscularity` and `jaw_width` shape keys. Set their default weights between 0 and 1. |
+| `blender.preview` | `main` Blender or GLB | `.png` | Renders a square image with Cycles on the CPU. Set `resolution`, `azimuth`, `elevation` or `light_energy`. Exported LOD and collision groups are hidden in the render. |
+
+For character assembly, preserve mesh object names, vertex order and polygon indices in the body and face files. The processor reads the edited vertices or the corresponding named shape key. Author armor in place with all vertices weighted to bones on the base rig. If the armor has its own armature modifier, the referenced bones must share the base rig's rest transforms.
+
+## Validate production assets
+
+The four validator steps produce a JSON report on their `main` output. Add them as prerequisites of the relevant downstream steps. Pipetool gates each report automatically. A failed build includes structured findings in its `--json` output and preserves the previous publication.
+
+| Validator | Inputs | Contract |
+| --- | --- | --- |
+| `validate.weapon` | `main` model, `lod` scene, `collision` hull, `materials` library | Checks mesh geometry in meters, a `grip` Empty at the export origin, per-level triangle budgets, convex collision coverage and material library coverage. Set `length`, `length_tolerance`, `max_triangles`, `lod_levels`, `require_grip`, `grip_tolerance`, `collision_tolerance` and `require_materials` in the step or its preset as needed. |
+| `validate.skeleton` | `main` rigged GLB, `skeleton` JSON | Checks joint names, hierarchy, optional local rest matrices, inverse bind matrices and skin weights. Supports `rest_tolerance`, `bind_tolerance`, `weight_tolerance` and `allow_extra_joints`. |
+| `validate.animation` | `main` rigged GLB, `clips` GLB | Checks named joint translation, rotation and scale channels, their keyframes, clip and rig rest transforms, and joint hierarchy. Supports `required_clips`, `min_duration`, `max_duration` and `rest_tolerance`. Durations are in seconds. The clip GLB can contain animation without mesh geometry. |
+| `validate.fit` | `main` assembled Blender or GLB character, `clips` GLB | Samples clip endpoints and evenly spaced poses, then checks armor binding, surface intersections and optional minimum clearance in meters. Set `samples_per_clip` (default 5), `min_clearance`, or `require_armor`. The assembler marks armor objects. Use `armor_objects` to identify armor in an authored or older assembly. |
+
+`validate.skeleton` and `validate.animation` read embedded GLB data directly. Weapon, fit and morph checks use local Blender. Fit checks cover sampled poses, surface intersections, containment for closed body meshes, and distances from sampled mesh vertices. Use previews to judge the result in motion.
+
+A version 1 skeleton JSON declares each joint's expected parent. Give the root joint a `null` parent. You can include a 16-number, column-major glTF local rest `matrix` for any joint.
+
+```json
+{
+  "version": 1,
+  "units": "meters",
+  "up_axis": "Y",
+  "joints": {
+    "mixamorig:Hips": {"parent": null},
+    "mixamorig:Spine": {"parent": "mixamorig:Hips"}
+  }
+}
+```
+
+By default, the rig must match the complete joint list. Populate it with all required joints for production.
+
+Use `checks: [morph_compatible]` on a body or face candidate step whose `main` input is the base rig. The check compares mesh names, vertex counts, and indexed polygons before approval. It also checks authored file sources against their recipe's base rig. Preserve the correspondence of vertices as you edit the morph.
+
 ## Configure providers
 
 For online generation, copy the [configuration template](.pipetool.config.example) to `.pipetool.config` in the directory where you run the tool, or select a file with `--config PATH`. Use `KEY=VALUE` entries. Relative paths resolve from the config file's directory.

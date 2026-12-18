@@ -183,7 +183,7 @@ class Review:
             )
             port = next(port for port, item in base.outputs.items() if item.filename == entry["file"])
             outputs = effective | {port: outputs["main"]}
-        return checks.receipts(node.checks, prepared.inputs, outputs), (prepared, context)
+        return self.runner.receipts(node.checks, prepared.inputs, outputs), (prepared, context)
 
     def decide(self, node: Node, entry: dict, decision: str, reason: str | None) -> dict:
         self.runner.resume(node)
