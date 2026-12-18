@@ -65,10 +65,10 @@ Use `status`, `explain ASSET`, and `dependents ASSET` to inspect work. Use `edit
 
 ## Configure providers
 
-For online generation, put provider settings in `.pipetool.config` in the directory where you run the tool, or select a file with `--config PATH`. Use `KEY=VALUE` entries. Relative paths resolve from the config file's directory.
+For online generation, copy the [configuration template](.pipetool.config.example) to `.pipetool.config` in the directory where you run the tool, or select a file with `--config PATH`. Use `KEY=VALUE` entries. Relative paths resolve from the config file's directory.
 
 - Codex-backed image generation and Astra use an authenticated Codex CLI. Set `CODEX_HOME` to select an authenticated configuration and `CODEX_EXECUTABLE` to select a binary.
-- The `tripo` REST processor uses the developer API balance. Set `API_SECRETS_FILE` to a local credentials file containing `TRIPO_API_KEY`.
+- The `tripo` REST processor uses the developer API balance. Copy the [credentials template](.secrets.example) to `.secrets` next to your configuration file and fill in `TRIPO_API_KEY`. Set `API_SECRETS_FILE` if you use a different path.
 - The `tripo.studio` processor uses Studio credits. Run `uv run --project pipetool python pipetool/pipeline.py studio login` to authorize it.
 
 Keep local credentials and configuration out of Git. Version your project recipes, asset definitions, lockfiles, build records, and artifacts needed to reproduce releases. Generated previews, materialized releases, and the tool's local cache can be ignored.

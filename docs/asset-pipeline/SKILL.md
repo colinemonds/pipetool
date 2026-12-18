@@ -37,9 +37,9 @@ Use `--offline` to reuse local results and run local steps without external call
 
 ## Run and recover provider jobs
 
-Create `.pipetool.config` in the directory where you run the CLI. Select another file with `--config PATH`. For example, from `pipetool/` use `uv run python pipeline.py build --config ../.pipetool.config` to use the asset project's root configuration. The file accepts UTF-8 `KEY=VALUE` lines, blank lines, and lines beginning with `#`. Quote values with single or double quotes if desired. Relative paths resolve from the config file's directory. Asset and cache paths resolve from the asset project root.
+Copy the [configuration template](../../.pipetool.config.example) to `.pipetool.config` in the directory where you run the CLI. Select another file with `--config PATH`. For example, from `pipetool/` use `uv run python pipeline.py build --config ../.pipetool.config` to use the asset project's root configuration. The file accepts UTF-8 `KEY=VALUE` lines, blank lines, and lines beginning with `#`. Quote values with single or double quotes if desired. Relative paths resolve from the config file's directory. Asset and cache paths resolve from the asset project root.
 
-For the `tripo` REST processor, set `API_SECRETS_FILE` to a local credential file, such as `API_SECRETS_FILE=.secrets`. Add a `TRIPO_API_KEY=...` line to that file with your key. The CLI opens the credential file when it starts or polls a REST job. Keep both local files out of version control. REST jobs use the developer API balance.
+For the `tripo` REST processor, copy the [credentials template](../../.secrets.example) to `.secrets` next to your configuration file and fill in `TRIPO_API_KEY`. The configuration template points to that filename. The CLI opens the credential file when it starts or polls a REST job. Keep both local files out of version control. REST jobs use the developer API balance.
 
 The `tripo.studio` processor connects directly to the hosted Studio MCP server and uses Studio credits. From the asset project root, authorize your Studio account in the browser, then check the available tools. Substitute the ID of an asset whose recipe uses a Studio processor.
 
