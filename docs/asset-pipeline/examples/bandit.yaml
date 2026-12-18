@@ -1,0 +1,38 @@
+version: 1
+id: characters/bandit_01
+type: character
+assembly:
+  inputs:
+    main:
+      asset: characters/human_base
+      step: rigging
+      output: main
+    body:
+      asset: characters/human_base
+      step: body
+      output: main
+    face:
+      asset: characters/human_base
+      step: face
+      output: main
+    armor:
+      asset: equipment/leather
+      step: export
+      output: main
+  settings:
+    jaw_width: 0.81
+    muscularity: 0.78
+validation:
+  inputs:
+    main:
+      asset: characters/human_base
+      step: rigging
+      output: main
+motion:
+  inputs:
+    main:
+      asset: characters/human_base
+      step: rigging
+      output: main
+approval:
+  assembly: manual

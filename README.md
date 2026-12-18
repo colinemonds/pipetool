@@ -73,6 +73,12 @@ For online generation, put provider settings in `.pipetool.config` in the direct
 
 Keep local credentials and configuration out of Git. Version your project recipes, asset definitions, lockfiles, build records, and artifacts needed to reproduce releases. Generated previews, materialized releases, and the tool's local cache can be ignored.
 
+## Documentation
+
+- [Operator skill](docs/asset-pipeline/SKILL.md) for planning, building, reviewing, and recovering assets
+- [Asset file formats](docs/asset-pipeline/asset-pipeline-formats.md) and [recipe contracts](docs/asset-pipeline/recipe-format.md), with YAML examples
+- [Feature requirements](docs/asset-pipeline/asset-pipeline-features.md) and [implementation plan](docs/asset-pipeline/implementation-plan.md)
+
 ## Run the tests
 
 From the Pipetool checkout, run `uv run --locked pytest`.
