@@ -106,6 +106,8 @@ To use OpenRouter for a recipe's reference step, set `uses: openrouter.imagegen`
 
 The step also accepts style definitions and PNG, JPEG, or WebP input references. If the step has references, choose a model with image input support. OpenRouter bills each generation to the account associated with the API key. Use the usual Pipetool review workflow to select the generated PNG. [OpenRouter Images API](https://openrouter.ai/docs/guides/overview/multimodal/image-generation)
 
+To switch an individual asset whose recipe uses `imagegen`, set `generator: openrouter.imagegen` and `settings.model` in that asset's step override.
+
 ## Documentation
 
 - [Operator skill](docs/asset-pipeline/SKILL.md) for planning, building, reviewing, and recovering assets

@@ -236,11 +236,17 @@ def test_downloaded_job_can_finish_recording_offline(tmp_path, cli, tripo_api, m
     assert tripo_api.routes == routes
 
 
-def test_openrouter_imagegen_records_candidate_and_reuses_it_offline(tmp_path, cli, monkeypatch):
-    define(
-        tmp_path, "openrouter.imagegen", infile=png(), output="output.png", check="image",
-        settings="    settings: {model: google/gemini-2.5-flash-image, prompt: Conduit, style: night}\n",
+@pytest.mark.parametrize("asset_override", [False, True])
+def test_openrouter_imagegen_records_candidate_and_reuses_it_offline(tmp_path, cli, monkeypatch, asset_override):
+    settings = "{model: google/gemini-2.5-flash-image, prompt: Conduit, style: night}"
+    asset = define(
+        tmp_path, "imagegen" if asset_override else "openrouter.imagegen",
+        infile=png(), output="output.png", check="image",
+        settings="" if asset_override else f"    settings: {settings}\n",
     )
+    if asset_override:
+        with (asset / "asset.yaml").open("a", encoding="utf-8") as file:
+            file.write(f"model:\n  generator: openrouter.imagegen\n  settings: {settings}\n")
     styles = tmp_path / "pipeline/art/styles"
     styles.mkdir(parents=True)
     (styles / "night.yaml").write_text("version: 1\nbrief: Night lighting\n", encoding="utf-8")

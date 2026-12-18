@@ -357,7 +357,7 @@ def compile_node(paths: WorkspacePaths, directory: Path, key: Key, step: Step, o
     processor = step.uses
     if override and override.generator:
         generator = override.generator
-        if generator not in PROCESSORS or generator != processor:
+        if generator != processor and not {generator, processor} <= IMAGE_PROCESSORS:
             raise ConfigError(f"incompatible processor {generator!r}")
         processor = generator
     inputs = {}
