@@ -1,0 +1,111 @@
+version: 1
+type: weapon
+targets:
+  - export
+  - preview
+steps:
+  reference:
+    uses: imagegen
+    outputs:
+      main: reference.png
+    checks:
+      - image
+  model:
+    uses: tripo
+    inputs:
+      main:
+        step: reference
+        output: main
+    outputs:
+      main: tripo.glb
+    checks:
+      - mesh_readable
+  processing:
+    uses: blender.cleanup
+    inputs:
+      main:
+        step: model
+        output: main
+    outputs:
+      main: model.blend
+  refinement:
+    uses: astra
+    optional: true
+    inputs:
+      main:
+        step: processing
+        output: main
+    outputs:
+      main: model.blend
+    checks:
+      - mesh_readable
+  lod:
+    uses: blender.lod
+    inputs:
+      main:
+        step: refinement
+        output: main
+    outputs:
+      main: lods.blend
+  collision:
+    uses: blender.collision
+    inputs:
+      main:
+        step: refinement
+        output: main
+    outputs:
+      main: collision.glb
+  materials:
+    uses: blender.materials
+    inputs:
+      main:
+        step: refinement
+        output: main
+    outputs:
+      main: materials.blend
+  validation:
+    uses: validate.weapon
+    inputs:
+      main:
+        step: refinement
+        output: main
+      lod:
+        step: lod
+        output: main
+      collision:
+        step: collision
+        output: main
+      materials:
+        step: materials
+        output: main
+    outputs:
+      main: report.json
+  export:
+    uses: blender.export
+    inputs:
+      main:
+        step: refinement
+        output: main
+      lod:
+        step: lod
+        output: main
+      collision:
+        step: collision
+        output: main
+      materials:
+        step: materials
+        output: main
+    requires:
+      - validation
+    outputs:
+      main: model.glb
+    checks:
+      - glb_readable
+  preview:
+    uses: blender.preview
+    inputs:
+      main:
+        step: export
+        output: main
+    outputs:
+      main: preview.png

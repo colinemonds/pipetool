@@ -1,0 +1,10 @@
+.pipetool.config
+.secrets
+.venv/
+.cache/
+.uv-cache/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.coverage
+htmlcov/

@@ -1,0 +1,129 @@
+version: 1
+type: character
+targets:
+  - export
+  - preview
+steps:
+  reference:
+    uses: imagegen
+    outputs:
+      main: reference.png
+    checks:
+      - image
+  model:
+    uses: tripo
+    inputs:
+      main:
+        step: reference
+        output: main
+    outputs:
+      main: tripo.glb
+    checks:
+      - mesh_readable
+  processing:
+    uses: blender.cleanup
+    inputs:
+      main:
+        step: model
+        output: main
+    outputs:
+      main: model.blend
+  rigging:
+    uses: tripo.rig
+    inputs:
+      main:
+        step: processing
+        output: main
+      skeleton:
+        file: skeleton.json
+    outputs:
+      main: rig.glb
+    checks:
+      - rig_readable
+  validation:
+    uses: validate.skeleton
+    inputs:
+      main:
+        step: rigging
+        output: main
+      skeleton:
+        file: skeleton.json
+    outputs:
+      main: skeleton-report.json
+  motion:
+    uses: validate.animation
+    inputs:
+      main:
+        step: rigging
+        output: main
+      clips:
+        file: animations.glb
+    outputs:
+      main: motion-report.json
+  body:
+    uses: astra
+    inputs:
+      main:
+        step: rigging
+        output: main
+    outputs:
+      main: body.blend
+    checks:
+      - morph_compatible
+  face:
+    uses: astra
+    inputs:
+      main:
+        step: rigging
+        output: main
+    outputs:
+      main: face.blend
+    checks:
+      - morph_compatible
+  assembly:
+    uses: blender.character
+    inputs:
+      main:
+        step: rigging
+        output: main
+      body:
+        step: body
+        output: main
+      face:
+        step: face
+        output: main
+    requires:
+      - validation
+      - motion
+    outputs:
+      main: character.blend
+  fit:
+    uses: validate.fit
+    inputs:
+      main:
+        step: assembly
+        output: main
+      clips:
+        file: animations.glb
+    outputs:
+      main: fit-report.json
+  export:
+    uses: blender.export
+    inputs:
+      main:
+        step: assembly
+        output: main
+    requires:
+      - fit
+    outputs:
+      main: character.glb
+    checks:
+      - glb_readable
+  preview:
+    uses: blender.preview
+    inputs:
+      main:
+        step: export
+        output: main
+    outputs:
+      main: preview.png

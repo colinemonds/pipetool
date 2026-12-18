@@ -9,6 +9,9 @@ from core.cli import main
 from core.store import fingerprint
 
 
+FIXTURES = Path(__file__).with_name("fixtures")
+
+
 RECIPE = """\
 version: 1
 type: fixture
@@ -292,10 +295,8 @@ result:
 
 
 def test_bandit_skips_local_generation(tmp_path, invoke):
-    repo_root = Path(__file__).resolve().parents[2]
-    fixtures = repo_root / "docs/asset-pipeline/examples"
-    put(tmp_path, "pipeline/recipes/character.yaml", (fixtures / "character.yaml").read_text())
-    put(tmp_path, "pipeline/assets/characters/bandit_01/asset.yaml", (fixtures / "bandit.yaml").read_text())
+    put(tmp_path, "pipeline/recipes/character.yaml", (FIXTURES / "character.yaml").read_text())
+    put(tmp_path, "pipeline/assets/characters/bandit_01/asset.yaml", (FIXTURES / "bandit.yaml").read_text())
     put(tmp_path, "pipeline/assets/characters/human_base/asset.yaml", """\
 version: 1
 id: characters/human_base
@@ -321,9 +322,7 @@ steps:
 
 
 def test_weapon_recipe_plans_without_tools(tmp_path, invoke):
-    repo_root = Path(__file__).resolve().parents[2]
-    recipe = repo_root / "pipeline/recipes/weapon.yaml"
-    put(tmp_path, "pipeline/recipes/weapon.yaml", recipe.read_text())
+    put(tmp_path, "pipeline/recipes/weapon.yaml", (FIXTURES / "weapon.yaml").read_text())
     put(tmp_path, "pipeline/assets/weapons/sword/asset.yaml", """\
 version: 1
 id: weapons/sword
