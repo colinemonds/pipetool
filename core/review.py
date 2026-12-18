@@ -2,14 +2,33 @@
 
 from contextlib import closing
 from difflib import unified_diff
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import mkdtemp
 
 from core import checks
 from core.build import Action, Prepared, Runner
-from core.config import ConfigError, Node
+from core.config import ConfigError, Node, confined
 from core.jobs import EXTERNAL
 from core.overrides import conflict_report, files_for_result, output_hashes
 from core.state import lock_path, pending_candidates, read_lock, review_decision
-from core.store import ArtifactError, BlockedError, Result, write_json
+from core.store import ArtifactError, BlockedError, Result, verified_copy, write_json
+
+
+def open_in_default_app(path: Path) -> None:
+    try:
+        if sys.platform == "win32":
+            os.startfile(path, "open")
+        else:
+            opener = "open" if sys.platform == "darwin" else "xdg-open"
+            subprocess.Popen(
+                [opener, str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+    except OSError as error:
+        raise OSError(f"Could not open review copy {path}: {error}") from error
 
 
 class Review:
@@ -92,7 +111,7 @@ class Review:
             raise BlockedError(f"{result.result_id}: candidate inputs changed during review")
         return prepared, None
 
-    def report(self, node: Node, entry: dict) -> dict:
+    def report(self, node: Node, entry: dict, *, open_port: str | None = None) -> dict:
         result = self.result(entry)
         candidate = files_for_result(self.store, result)
         selected_entry = read_lock(node)["steps"].get(node.key.step)
@@ -123,7 +142,7 @@ class Review:
             stale = str(error)
         old_inputs = (selected_entry or {}).get("input_roles", {})
         new_inputs = result.descriptor.inputs
-        return {
+        report = {
             **entry, "asset": node.key.asset, "created_at": result.created_at, "kind": result.kind,
             "descriptor": result.descriptor.model_dump(), "origin": result.origin.model_dump(),
             "provider": result.provider, "task_id": result.task_id, "usage": result.usage,
@@ -139,6 +158,18 @@ class Review:
             "differences": differences, "stale": stale, "current_checks": current_checks,
             "comparison_issue": comparison_issue,
         }
+        if open_port is not None:
+            if open_port not in candidate:
+                raise ConfigError(f"unknown output port {open_port!r}; available: {', '.join(sorted(candidate))}")
+            root = confined(self.store.paths.cache_root, "review")
+            root.mkdir(parents=True, exist_ok=True)
+            directory = Path(mkdtemp(prefix=f"{result.result_id[:8]}-", dir=root))
+            for port, output in result.outputs.items():
+                verified_copy(candidate[port].path, confined(directory, output.filename), output.integrity)
+            path = confined(directory, result.outputs[open_port].filename)
+            open_in_default_app(path)
+            report["opened"] = {"port": open_port, "path": str(path)}
+        return report
 
     def candidate_checks(
         self, node: Node, entry: dict, result: Result,

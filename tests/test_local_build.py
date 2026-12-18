@@ -368,6 +368,44 @@ def pending_id(report):
     return report["candidates"][-1]["candidate"]
 
 
+def test_review_opens_an_isolated_named_copy_of_one_candidate(workspace, invoke, monkeypatch):
+    from core import review
+
+    put(workspace, "pipeline/recipes/fixture.yaml", RECIPE.replace(
+        "uses: fixture.write", "uses: fixture.generate\n    approval: manual",
+    ))
+    launched = []
+    monkeypatch.setattr(review, "open_in_default_app", launched.append)
+    invoke(workspace, "build", "one", exit_code=3)
+    pending = invoke(workspace, "review", "one")["candidates"][0]
+    before = read_lockfile(workspace)
+    assert launched == []
+
+    opened = invoke(workspace, "review", "one", "--open")["candidates"][0]["opened"]
+    path = Path(opened["path"])
+    assert launched == [path]
+    assert opened["port"] == "main"
+    assert path.name == "primary.txt"
+    assert path.is_relative_to(workspace / "pipetool/.cache/review")
+    original = Path(pending["candidate_paths"]["main"])
+    original_bytes = original.read_bytes()
+    assert path.read_bytes() == original_bytes
+    path.write_text("Changed in the viewer", encoding="utf-8")
+    assert original.read_bytes() == original_bytes
+    assert read_lockfile(workspace) == before
+
+    invoke(workspace, "regenerate", "one", "--step", "producer")
+    invoke(workspace, "review", "one", "--open", exit_code=2)
+    target = ("review", "one", "--candidate", pending["candidate"][:8], "--open")
+    invoke(workspace, *target, "--port", "missing", exit_code=2)
+    second = invoke(workspace, *target, "--port", "extra")["candidates"][0]["opened"]
+    extra = Path(second["path"])
+    assert launched == [path, extra]
+    assert extra.name == "extra.txt"
+    assert extra.read_bytes() == Path(pending["candidate_paths"]["extra"]).read_bytes()
+    assert extra.with_name("primary.txt").read_bytes() == original_bytes
+
+
 def test_candidate_review_rejection_and_historical_approval(workspace, invoke):
     put(workspace, "pipeline/recipes/fixture.yaml", REVIEW_RECIPE)
     asset(workspace, "one", "producer: {text: A}\n")

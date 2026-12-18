@@ -48,6 +48,7 @@ class Request:
     config: Path | None
     studio_command: str | None
     print_url: bool
+    open_port: str | None
 
 
 class Parser(argparse.ArgumentParser):
@@ -119,6 +120,9 @@ def parse(argv: list[str]) -> Request:
             command.add_argument("--step", required=not optional)
             if name in ("review", "approve", "reject"):
                 command.add_argument("--candidate", required=name != "review")
+            if name == "review":
+                command.add_argument("--open", action="store_true", help="open a candidate output in the default application")
+                command.add_argument("--port", help="output to open (default: main)")
             if name in ("approve", "reject"):
                 command.add_argument("--reason")
             if name in ("edit", "resolve", "revert"):
@@ -148,6 +152,11 @@ def parse(argv: list[str]) -> Request:
         raise ConfigError("--candidate requires a candidate ID or unique prefix")
     if getattr(args, "job", None) == "":
         raise ConfigError("--job requires a job ID or unique prefix")
+    open_port = getattr(args, "port", None)
+    if getattr(args, "open", False):
+        open_port = identifier(open_port) if open_port is not None else "main"
+    elif open_port is not None:
+        raise ConfigError("--port requires --open")
     return Request(
         args.command, targets, args.json,
         getattr(args, "dot", False), getattr(args, "cache_command", None),
@@ -159,6 +168,7 @@ def parse(argv: list[str]) -> Request:
         args.config,
         getattr(args, "studio_command", None),
         getattr(args, "print_url", False),
+        open_port,
     )
 
 
@@ -186,10 +196,14 @@ def run_review(request: Request, runner: Runner, report: dict) -> int:
     if command in ("review", "approve", "reject"):
         candidates = review.candidates(asset, request.step, request.candidate)
         if command == "review":
+            if request.open_port is not None and len(candidates) != 1:
+                if not candidates:
+                    raise BlockedError("No pending candidates match this review.")
+                raise ConfigError("Multiple pending candidates match. Use --candidate to select one.")
             report["candidates"] = []
             for node, entry in candidates:
                 try:
-                    report["candidates"].append(review.report(node, entry))
+                    report["candidates"].append(review.report(node, entry, open_port=request.open_port))
                 except (ArtifactError, BlockedError, OSError) as error:
                     report["issues"].append(issue(node.key.asset, error))
             return issue_exit(report)
@@ -480,6 +494,8 @@ def render(report: dict, *, as_json: bool, dot: bool = False) -> None:
                 print(f"    Candidate path: {candidate['candidate_paths'][port]}")
             for line in diff["diff"]:
                 print(f"    {line}")
+        if opened := candidate.get("opened"):
+            print(f"  Review copy ({opened['port']}): {opened['path']}")
     if "candidates" in report and not report["candidates"] and not report["issues"]:
         print("No pending candidates.")
     if decision := report.get("decision"):
