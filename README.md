@@ -53,6 +53,24 @@ uv run --project pipetool python pipetool/pipeline.py validate hello
 
 The build writes `hello.txt` under `pipeline/assets/hello/message/generated/` and publishes the passing release under `pipeline/build/hello/`.
 
+## Generate a mesh LOD with Blender
+
+Use `blender.lod` to reduce a self-contained GLB or Blender scene to a triangle budget. Install Blender with glTF support on PATH or set the `BLENDER_EXECUTABLE` environment variable. This processor runs offline and works with the stock CLI and dashboard.
+
+```yaml
+  lod:
+    uses: blender.lod
+    inputs:
+      main: {step: model, output: main}
+    settings:
+      target_triangles: 200000
+    outputs:
+      main: lod.glb
+    checks: [glb_readable]
+```
+
+The budget defaults to 200,000 triangles and applies to the meshes in the active scene before any other Blender modifiers. Blender keeps object transforms, pivots, materials, and UVs on retained faces. Choose `.glb` or `.blend` for the output. An input already within budget passes through byte for byte when its format matches the output. Reducing meshes with morph targets or an unattainable budget fails the step. Compressed GLBs require the corresponding Blender importer support.
+
 ## Review and publish assets
 
 ```sh

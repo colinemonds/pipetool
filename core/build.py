@@ -191,8 +191,9 @@ class Runner:
                     dependencies["studio_sources"] = fingerprint(studio_sources)
         else:
             dependencies = {"processor_script": self.script_hash}
+        revision = processor.revision() if callable(processor.revision) else processor.revision
         descriptor = Descriptor(
-            version=1, processor=node.processor, revision=processor.revision, settings=settings,
+            version=1, processor=node.processor, revision=revision, settings=settings,
             inputs={port: item.digest for port, item in inputs.items()}, outputs=node.outputs,
             dependencies=dependencies,
         )

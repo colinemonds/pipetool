@@ -1,4 +1,4 @@
-"""Offline fixture processors and identifiers for planned integrations."""
+"""Local processors and identifiers for planned integrations."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from processors.blender import LodSettings, lod, lod_revision
 
 class CopySettings(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -44,7 +45,7 @@ def generate_variant(inputs: dict[str, Path], settings: dict, outputs: dict[str,
 
 @dataclass(frozen=True)
 class Processor:
-    revision: str = "1"
+    revision: str | Callable[[], str] = "1"
     settings: type[BaseModel] | None = None
     inputs: frozenset[str] = frozenset()
     run: Callable | None = None
@@ -55,9 +56,12 @@ PROCESSORS = {
     "fixture.copy": Processor(settings=CopySettings, inputs=frozenset({"main"}), run=copy_input),
     "fixture.write": Processor(settings=WriteSettings, run=write_text),
     "fixture.generate": Processor(settings=WriteSettings, run=generate_variant, generative=True),
+    "blender.lod": Processor(
+        revision=lod_revision, settings=LodSettings, inputs=frozenset({"main"}), run=lod,
+    ),
     **{name: Processor(generative=True) for name in ("imagegen", "tripo", "tripo.rig", "astra")},
     **{name: Processor() for name in (
-        "blender.cleanup", "blender.lod", "blender.collision", "blender.materials",
+        "blender.cleanup", "blender.collision", "blender.materials",
         "blender.export", "blender.preview", "blender.character", "validate.weapon",
         "validate.skeleton", "validate.animation", "validate.fit",
     )},

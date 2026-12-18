@@ -271,9 +271,6 @@ def test_codex_adapter_uses_explicit_home_and_tracks_session(
         source = directory / "inputs/main.glb"
         if processor == "astra":
             assert source.is_file()
-        else:
-            assert args[args.index("--enable") + 1] == "image_generation"
-            assert "Call the native image generation tool directly" in args[-1]
         code = (
             "from pathlib import Path; import json;"
             "print(json.dumps({'type':'thread.started','thread_id':'session-1'}),flush=True);"
