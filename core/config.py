@@ -15,16 +15,19 @@ from ruamel.yaml.tokens import AliasToken, AnchorToken, TagToken
 
 from core.paths import WorkspacePaths
 from generators.codex import AstraSettings, ImageSettings
+from generators.openrouter import PROCESSOR as OPENROUTER_IMAGEGEN, OpenRouterImageSettings
 from generators.studio_mcp import StudioSettings
 from generators.studio_operations import SCHEMAS as STUDIO_OPERATIONS
 from generators.tripo import TripoSettings
 from processors.local import PROCESSORS as LOCAL_PROCESSORS, Processor
 
 PROCESSORS = LOCAL_PROCESSORS | {
-    name: Processor(generative=True) for name in ("tripo.studio", *STUDIO_OPERATIONS)
+    name: Processor(generative=True) for name in (OPENROUTER_IMAGEGEN, "tripo.studio", *STUDIO_OPERATIONS)
 }
+IMAGE_PROCESSORS = {"imagegen", OPENROUTER_IMAGEGEN}
 PROVIDER_SETTINGS = {
     "imagegen": ImageSettings, "astra": AstraSettings,
+    OPENROUTER_IMAGEGEN: OpenRouterImageSettings,
     "tripo": TripoSettings, "tripo.studio": StudioSettings,
 } | STUDIO_OPERATIONS
 
@@ -272,7 +275,7 @@ class Graph:
                 raise ConfigError(f"{path}: expected preset for {node.processor}")
             settings = merge_settings(settings, preset.settings)
         settings = merge_settings(settings, node.settings["asset"])
-        if node.processor == "imagegen" and "style" in settings:
+        if node.processor in IMAGE_PROCESSORS and "style" in settings:
             style = settings["style"]
             if not isinstance(style, str):
                 raise ConfigError("style must name a style definition")

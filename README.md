@@ -86,10 +86,25 @@ Use `status`, `explain ASSET`, and `dependents ASSET` to inspect work. Use `edit
 For online generation, copy the [configuration template](.pipetool.config.example) to `.pipetool.config` in the directory where you run the tool, or select a file with `--config PATH`. Use `KEY=VALUE` entries. Relative paths resolve from the config file's directory.
 
 - Codex-backed image generation and Astra use an authenticated Codex CLI. Set `CODEX_HOME` to select an authenticated configuration and `CODEX_EXECUTABLE` to select a binary.
+- The `openrouter.imagegen` processor uses OpenRouter credits. Set `OPENROUTER_API_KEY` in the [credentials file](.secrets.example) selected by `API_SECRETS_FILE`.
 - The `tripo` REST processor uses the developer API balance. Copy the [credentials template](.secrets.example) to `.secrets` next to your configuration file and fill in `TRIPO_API_KEY`. Set `API_SECRETS_FILE` if you use a different path.
 - The `tripo.studio` processor uses Studio credits. Run `uv run --project pipetool python pipetool/pipeline.py studio login` to authorize it.
 
 Keep local credentials and configuration out of Git. Version your project recipes, asset definitions, lockfiles, build records, and artifacts needed to reproduce releases. Generated previews, materialized releases, and the tool's local cache can be ignored.
+
+To use OpenRouter for a recipe's reference step, set `uses: openrouter.imagegen` and provide an OpenRouter image model in `settings.model`.
+
+```yaml
+  reference:
+    uses: openrouter.imagegen
+    settings:
+      model: google/gemini-2.5-flash-image
+      prompt: Studio product photo of a galvanized steel conduit bracket.
+    outputs: {main: reference.png}
+    checks: [image]
+```
+
+The step also accepts style definitions and PNG, JPEG, or WebP input references. If the step has references, choose a model with image input support. OpenRouter bills each generation to the account associated with the API key. Use the usual Pipetool review workflow to select the generated PNG. [OpenRouter Images API](https://openrouter.ai/docs/guides/overview/multimodal/image-generation)
 
 ## Documentation
 

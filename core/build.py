@@ -11,7 +11,9 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from core import checks
-from core.config import PROCESSORS, ConfigError, Graph, Key, Node, OutputRef, confined, load_graph
+from core.config import (
+    IMAGE_PROCESSORS, PROCESSORS, ConfigError, Graph, Key, Node, OutputRef, confined, load_graph,
+)
 from core.jobs import EXTERNAL, Jobs, active_job
 from core.overrides import Overrides, candidate_entry, files_for_result, output_hashes
 from core.provider_config import ProviderConfig
@@ -21,7 +23,7 @@ from core.store import (
     fingerprint, hash_file, read_json, verified_copy, write_json,
 )
 from processors import local
-from generators import codex, studio_mcp, studio_operations, tripo
+from generators import codex, openrouter, studio_mcp, studio_operations, tripo
 from processors import formats
 
 READY = {"source", "alias", "current", "reuse", "restore", "built"}
@@ -177,7 +179,9 @@ class Runner:
             return Action("blocked", f"processor {node.processor} is unavailable", changes)
         if external:
             self.check_provider_contract(node, settings, inputs)
-            script = {"tripo": tripo, "tripo.studio": studio_mcp}.get(node.processor, codex)
+            script = {
+                "tripo": tripo, "tripo.studio": studio_mcp, openrouter.PROCESSOR: openrouter,
+            }.get(node.processor, codex)
             if node.processor in studio_operations.SCHEMAS:
                 script = studio_operations
                 studio_sources = self.studio_sources(node, inputs, settings)
@@ -353,7 +357,7 @@ class Runner:
             if set(inputs) != expected or suffix != extension:
                 ports = ", ".join(sorted(expected)) or "no input ports"
                 raise ConfigError(f"{node.key}: {node.processor} requires {ports} and a {extension} output")
-        if node.processor == "imagegen" and (suffix != ".png" or not settings["prompt"].strip()):
+        if node.processor in IMAGE_PROCESSORS and (suffix != ".png" or not settings["prompt"].strip()):
             raise ConfigError(f"{node.key}: image generation requires a prompt and PNG output")
         if node.processor == "astra" and (
             set(inputs) != {"main"} or suffix not in {".glb", ".blend"} or not settings["instructions"].strip()

@@ -17,13 +17,14 @@ from core.store import (
     fingerprint, read_json, verified_copy, write_json,
 )
 from generators.codex import Codex
+from generators.openrouter import PROCESSOR as OPENROUTER_IMAGEGEN, OpenRouter
 from generators import studio_mcp, studio_operations
 from generators.tripo import ProviderFailed, ProviderUnavailable, SubmissionUncertain, Tripo
 from processors.formats import valid_output
 
 
 EXTERNAL = {
-    "tripo": "tripo", "astra": "codex", "imagegen": "codex",
+    "tripo": "tripo", "astra": "codex", "imagegen": "codex", OPENROUTER_IMAGEGEN: "openrouter",
     **dict.fromkeys(("tripo.studio", *studio_operations.SCHEMAS), "tripo_studio"),
 }
 ACTIVE = {"prepared", "submitting", "submitted", "downloaded", "uncertain"}
@@ -250,6 +251,12 @@ class Jobs:
                         usage = asyncio.run(studio_mcp.run(
                             self.studio_auth, job, reference, staged_download, descriptor.settings, save,
                         ))
+            elif provider == "openrouter":
+                client = OpenRouter(self.providers.openrouter_api_key())
+                staged = self.stage(path.parent, inputs, provider)
+                with atomic_file(target) as staged_download:
+                    self.transition(path, job, "submitting")
+                    usage = client.run(staged, staged_download, descriptor.settings)
             else:
                 if job["state"] == "submitted":
                     raise SubmissionUncertain("interrupted Codex session has no confirmed output")
@@ -297,7 +304,7 @@ class Jobs:
         staged = {}
         for role, item in sorted(inputs.items()):
             extension = ""
-            if provider == "codex":
+            if provider in {"codex", "openrouter"}:
                 with item.path.open("rb") as stream:
                     header = stream.read(16)
                 if header.startswith(b"glTF"):

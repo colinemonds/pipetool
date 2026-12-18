@@ -1,4 +1,5 @@
 import asyncio
+from base64 import b64encode
 from contextlib import asynccontextmanager
 import io
 import json
@@ -21,7 +22,7 @@ from core.config import Key
 from core.jobs import Jobs
 from core.paths import WorkspacePaths
 from core.store import Store
-from generators import codex, studio_mcp, studio_operations, studio_transport, tripo
+from generators import codex, openrouter, studio_mcp, studio_operations, studio_transport, tripo
 
 
 def png():
@@ -233,6 +234,78 @@ def test_downloaded_job_can_finish_recording_offline(tmp_path, cli, tripo_api, m
     cli("build", "--offline", expected=3)
     assert cli("review")["candidates"][0]["candidate"] == job["request_id"]
     assert tripo_api.routes == routes
+
+
+def test_openrouter_imagegen_records_candidate_and_reuses_it_offline(tmp_path, cli, monkeypatch):
+    define(
+        tmp_path, "openrouter.imagegen", infile=png(), output="output.png", check="image",
+        settings="    settings: {model: google/gemini-2.5-flash-image, prompt: Conduit, style: night}\n",
+    )
+    styles = tmp_path / "pipeline/art/styles"
+    styles.mkdir(parents=True)
+    (styles / "night.yaml").write_text("version: 1\nbrief: Night lighting\n", encoding="utf-8")
+    (tmp_path / ".pipetool.config").write_text("API_SECRETS_FILE=providers.fixture\n", encoding="utf-8")
+    secrets = tmp_path / "providers.fixture"
+    calls = []
+
+    def generate(url, *, json, headers, timeout, follow_redirects):
+        calls.append(url)
+        assert url == "https://openrouter.ai/api/v1/images"
+        assert headers == {"Authorization": "Bearer example-key"}
+        assert follow_redirects is False
+        image = b64encode(png()).decode()
+        assert json == {
+            "model": "google/gemini-2.5-flash-image", "prompt": "Conduit\n\nStyle guidance:\nNight lighting",
+            "output_format": "png", "response_format": "b64_json",
+            "input_references": [{
+                "type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}"},
+            }],
+        }
+        return httpx.Response(200, json={
+            "data": [{"b64_json": image}],
+            "usage": {"cost": 0.02, "total_tokens": 42, "details": "private-data"},
+        })
+
+    monkeypatch.setattr(openrouter.httpx, "post", generate)
+    monkeypatch.setattr(codex.subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected Codex call"))
+    cli("build", "--offline", expected=3)
+    secrets.write_text("OPENROUTER_API_KEY=\n", encoding="utf-8")
+    cli("build", expected=3)
+    assert cli("jobs")["jobs"][0]["state"] == "prepared"
+    assert not calls
+    secrets.write_text("OPENROUTER_API_KEY=example-key\n", encoding="utf-8")
+    assert "example-key" not in repr(cli("build", expected=3))
+    job = cli("jobs")["jobs"][0]
+    record = cli("review")["candidates"][0]
+    assert job["provider"] == record["provider"] == "openrouter"
+    assert job["state"] == "recorded"
+    assert record["usage"] == {"cost": 0.02, "total_tokens": 42}
+    cli("approve", "one", "--step", "model", "--candidate", record["candidate"])
+    secrets.unlink()
+    cli("build", "--offline")
+    cli("validate")
+    assert len(calls) == 1
+
+
+def test_openrouter_ambiguous_submission_is_not_retried(tmp_path, cli, monkeypatch):
+    define(
+        tmp_path, "openrouter.imagegen", output="output.png", check="image",
+        settings="    settings: {model: google/gemini-2.5-flash-image, prompt: Conduit}\n",
+    )
+    (tmp_path / ".pipetool.config").write_text("API_SECRETS_FILE=.secrets\n", encoding="utf-8")
+    (tmp_path / ".secrets").write_text("OPENROUTER_API_KEY=example-key\n", encoding="utf-8")
+    calls = []
+
+    def unavailable(*args, **kwargs):
+        assert "input_references" not in kwargs["json"]
+        calls.append(args)
+        raise httpx.ReadTimeout("private-data")
+
+    monkeypatch.setattr(openrouter.httpx, "post", unavailable)
+    assert "private-data" not in repr(cli("build", expected=3))
+    assert cli("jobs")["jobs"][0]["state"] == "uncertain"
+    cli("build", expected=3)
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("processor, suffix, raw, interrupted", [
