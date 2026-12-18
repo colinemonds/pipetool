@@ -85,6 +85,21 @@ Optional `lod` and `collision` inputs accept a single-scene Blender file or a se
 
 Run `build ASSET --offline` to export. The fingerprint includes the Blender build and export scripts, so an unchanged second build reuses the result.
 
+## Process assets with Blender
+
+The local Blender processors use the same executable setting as export. Their inputs are self-contained files, with Blender image textures packed and linked data made local. All stages run during offline builds.
+
+| Processor | Inputs | Main output | Settings and behavior |
+| --- | --- | --- | --- |
+| `blender.cleanup` | `main` Blender or GLB | `.blend` or `.glb` | Removes loose geometry from unskinned meshes and normalizes units to meters. Optional `length` sets the longest dimension in meters. `pivot` defaults to `original` and also accepts `center` or `grip`. The grip pivot needs an Empty named `grip`. Optional `merge_distance` welds static vertices in source Blender units. |
+| `blender.lod` | `main` static Blender or GLB | `.blend` | `levels` is a descending list of total triangle budgets, defaulting to `[15000, 7500, 2500]`. Each level is grouped under a named Empty. |
+| `blender.collision` | `main` Blender or GLB | `.glb` | `type: convex_hull` builds one hull around the evaluated mesh geometry. |
+| `blender.materials` | `main` Blender or GLB | `.blend` | Saves used materials under their source names for export. Optional `roughness` and `metallic` values between 0 and 1 replace the corresponding values and shader input links. |
+| `blender.character` | `main` rigged Blender or GLB, `body` and `face` Blender files, optional `armor` Blender or GLB | `.blend` | Builds `muscularity` and `jaw_width` shape keys. Set their default weights between 0 and 1. |
+| `blender.preview` | `main` Blender or GLB | `.png` | Renders a square image with Cycles on the CPU. Set `resolution`, `azimuth`, `elevation` or `light_energy`. Exported LOD and collision groups are hidden in the render. |
+
+For character assembly, preserve mesh object names, vertex order and polygon indices in the body and face files. The processor reads the edited vertices or the corresponding named shape key. Author armor in place with all vertices weighted to bones on the base rig. If the armor has its own armature modifier, the referenced bones must share the base rig's rest transforms.
+
 ## Configure providers
 
 For online generation, put provider settings in `.pipetool.config` in the directory where you run the tool, or select a file with `--config PATH`. Use `KEY=VALUE` entries. Relative paths resolve from the config file's directory.

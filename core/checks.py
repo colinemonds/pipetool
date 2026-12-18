@@ -1,6 +1,7 @@
 """Run versioned fixture checks against exact candidate or effective bytes."""
 
 from core.store import ArtifactError, BlockedError, File, fingerprint
+from generators import studio_operations
 from processors import formats
 
 VALIDATORS = {
@@ -8,6 +9,7 @@ VALIDATORS = {
     "image": lambda item: formats.png(item.path) or formats.jpeg(item.path),
     "mesh_readable": lambda item: formats.glb(item.path) or formats.blend(item.path),
     "glb_readable": lambda item: formats.glb(item.path),
+    "rig_readable": lambda item: studio_operations.valid_result(studio_operations.RIG, item.path, item.path.name),
 }
 AVAILABLE = frozenset(VALIDATORS)
 

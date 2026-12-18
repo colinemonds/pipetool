@@ -412,11 +412,13 @@ def load_graph(paths: WorkspacePaths) -> Graph:
             required = PROCESSORS[node.processor].inputs
             if set(node.inputs) != required:
                 raise ConfigError(f"{node.key}: expected inputs {', '.join(sorted(required)) or '(none)'}")
-        if node.processor == "blender.export":
-            if "main" not in node.inputs or node.inputs.keys() - blender.INPUT_PORTS:
-                raise ConfigError(f"{node.key}: Blender export needs main and accepts lod, collision and materials")
-            if set(node.outputs) != {"main"} or Path(node.outputs["main"]).suffix.lower() != ".glb":
-                raise ConfigError(f"{node.key}: Blender export needs a single main .glb output")
+        if node.processor in blender.OPERATIONS:
+            _, required, optional, extensions = blender.OPERATIONS[node.processor]
+            if required - node.inputs.keys() or node.inputs.keys() - (required | optional):
+                allowed = ", ".join(sorted(required | optional))
+                raise ConfigError(f"{node.key}: expected inputs {', '.join(sorted(required))}; allowed: {allowed}")
+            if set(node.outputs) != {"main"} or Path(node.outputs["main"]).suffix.lower() not in extensions:
+                raise ConfigError(f"{node.key}: expected a single main output ({', '.join(sorted(extensions))})")
         for filename in node.outputs.values():
             confined(node.directory, f"{node.key.step}/generated/{filename}")
     sorter = TopologicalSorter({key: sorted(nodes[key].dependencies) for key in sorted(nodes)})

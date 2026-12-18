@@ -198,7 +198,7 @@ class Runner:
                 dependencies["studio_tools"] = hash_file(Path(studio_mcp.__file__))[0]
                 if studio_sources:
                     dependencies["studio_sources"] = fingerprint(studio_sources)
-        elif node.processor == "blender.export":
+        elif node.processor in blender.OPERATIONS:
             if isinstance(self.blender_version, blender.BlenderUnavailable):
                 raise BlockedError(f"Blender unavailable: {self.blender_version}")
             tools = {"blender": self.blender_version}
@@ -207,6 +207,8 @@ class Runner:
                 "blender_script": hash_file(blender.EXPORT_SCRIPT)[0],
                 "file_formats": hash_file(Path(formats.__file__))[0],
             }
+            if node.processor != "blender.export":
+                dependencies["blender_operation"] = hash_file(blender.PROCESS_SCRIPT)[0]
         else:
             dependencies = {"processor_script": self.script_hash}
         descriptor = Descriptor(
@@ -546,8 +548,8 @@ class Runner:
             }
             for path in staged_outputs.values():
                 path.parent.mkdir(parents=True, exist_ok=True)
-            if node.processor == "blender.export":
-                processor.run(staged_inputs, staged_outputs, self.providers.blender_executable)
+            if node.processor in blender.OPERATIONS:
+                processor.run(node.processor, staged_inputs, descriptor.settings, staged_outputs, self.providers.blender_executable)
             else:
                 processor.run(staged_inputs, descriptor.settings, staged_outputs)
             outputs = {port: File.read(path) for port, path in staged_outputs.items()}

@@ -12,7 +12,9 @@ def load_model(path, *, primary=False):
         if primary:
             bpy.ops.wm.read_factory_settings(use_empty=True)
         before = set(bpy.context.scene.objects)
-        if bpy.ops.import_scene.gltf(filepath=str(path)) != {"FINISHED"}:
+        importer = bpy.ops.import_scene.gltf
+        options = {"disable_bone_shape": True} if "disable_bone_shape" in importer.get_rna_type().properties else {}
+        if importer(filepath=str(path), **options) != {"FINISHED"}:
             raise RuntimeError(f"Could not import {path.name}")
         return [obj for obj in bpy.context.scene.objects if obj not in before]
     if primary:
@@ -53,12 +55,31 @@ def apply_materials(path, objects):
     with bpy.data.libraries.load(str(path), link=False) as (available, loaded):
         names = sorted({name for _, _, name in slots}.intersection(available.materials))
         if not names:
+            if not slots and not available.materials:
+                return
             raise ValueError("materials.blend has no names matching the main model or LOD material slots")
         loaded.materials = names.copy()
     replacements = dict(zip(names, loaded.materials))
     for obj, index, name in slots:
         if name in replacements:
             obj.material_slots[index].material = replacements[name]
+
+
+def require_self_contained():
+    if any(library.users_id for library in bpy.data.libraries) or any(
+        image.source in {"FILE", "MOVIE", "SEQUENCE", "TILED"} and not image.packed_files
+        for image in bpy.data.images
+    ):
+        raise ValueError("Blender inputs must pack external images and make linked data local")
+
+
+def save_glb(output, *, animations=True):
+    result = bpy.ops.export_scene.gltf(
+        filepath=output, export_format="GLB", use_active_scene=True,
+        export_yup=True, export_animations=animations, export_extras=True,
+    )
+    if result != {"FINISHED"}:
+        raise RuntimeError("Blender's glTF exporter did not finish")
 
 
 def main(sources, output):
@@ -72,21 +93,10 @@ def main(sources, output):
         if port != "main":
             add_companion(port, objects)
         objects_by_port[port] = objects
-
     if "materials" in sources:
         apply_materials(Path(sources["materials"]), objects_by_port["main"] + objects_by_port.get("lod", []))
-    if any(library.users_id for library in bpy.data.libraries) or any(
-        image.source in {"FILE", "MOVIE", "SEQUENCE", "TILED"} and not image.packed_files
-        for image in bpy.data.images
-    ):
-        raise ValueError("export inputs must pack external images and make linked data local")
-
-    result = bpy.ops.export_scene.gltf(
-        filepath=output, export_format="GLB", use_active_scene=True,
-        export_yup=True, export_animations=True, export_extras=True,
-    )
-    if result != {"FINISHED"}:
-        raise RuntimeError("Blender's glTF exporter did not finish")
+    require_self_contained()
+    save_glb(output)
 
 
 if __name__ == "__main__":

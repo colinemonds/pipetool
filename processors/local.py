@@ -57,11 +57,13 @@ PROCESSORS = {
     "fixture.copy": Processor(settings=CopySettings, inputs=frozenset({"main"}), run=copy_input),
     "fixture.write": Processor(settings=WriteSettings, run=write_text),
     "fixture.generate": Processor(settings=WriteSettings, run=generate_variant, generative=True),
-    "blender.export": Processor(settings=blender.ExportSettings, inputs=blender.INPUT_PORTS, run=blender.export_glb),
+    **{
+        name: Processor(settings=settings, inputs=frozenset(required | optional), run=blender.run)
+        for name, (settings, required, optional, _) in blender.OPERATIONS.items()
+    },
     **{name: Processor(generative=True) for name in ("imagegen", "tripo", "tripo.rig", "astra")},
     **{name: Processor() for name in (
-        "blender.cleanup", "blender.lod", "blender.collision", "blender.materials",
-        "blender.preview", "blender.character", "validate.weapon",
+        "validate.weapon",
         "validate.skeleton", "validate.animation", "validate.fit",
     )},
 }
