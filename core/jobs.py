@@ -245,7 +245,7 @@ class Jobs:
                     else:
                         reference = (
                             self.stage(path.parent, inputs, provider)["main"]
-                            if job["state"] == "prepared" else None
+                            if job["state"] == "prepared" and "main" in inputs else None
                         )
                         usage = asyncio.run(studio_mcp.run(
                             self.studio_auth, job, reference, staged_download, descriptor.settings, save,

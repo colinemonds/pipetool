@@ -50,7 +50,7 @@ uv run --project pipetool python pipetool/pipeline.py build ASSET_ID
 uv run --project pipetool python pipetool/pipeline.py review ASSET_ID
 ```
 
-The browser uses a local callback on port 8717. The checkout stores the Studio authorization in the ignored `pipetool/.cache/auth/tripo-studio/` directory. Studio and REST both accept a PNG or JPEG on `main` and produce a GLB on `main`. Choose the processor in the recipe. That choice determines the billing account. Studio upload, generation, and GLB export use the same candidate review and offline reuse workflow as the REST adapter. [Tripo Studio MCP guide](https://www.tripo3d.ai/product-doc/studio/mcp/mcp-guide)
+The browser uses a local callback on port 8717. The checkout stores the Studio authorization in the ignored `pipetool/.cache/auth/tripo-studio/` directory. Studio and REST both accept a PNG or JPEG on `main` and produce a GLB on `main`. Studio can also generate a GLB from `settings.prompt` with no input ports. Choose the processor in the recipe. That choice determines the billing account. Studio upload, generation, and GLB export use the same candidate review and offline reuse workflow as the REST adapter. [Tripo Studio MCP guide](https://www.tripo3d.ai/product-doc/studio/mcp/mcp-guide)
 
 Use `studio login --print-url` to print the sign-in link in the terminal when browser authorization is needed. Open it in your preferred browser on the same machine and leave the command running until sign-in completes.
 

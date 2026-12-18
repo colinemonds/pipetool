@@ -1,4 +1,4 @@
-"""Run Astra and the Codex image skill in an isolated job directory."""
+"""Run Astra and Codex image generation in an isolated job directory."""
 
 import json
 import os
@@ -65,6 +65,7 @@ class Codex:
             "--output-last-message", str(response),
         ]
         if processor == "imagegen":
+            args.extend(["--enable", "image_generation"])
             def reference_order(role: str):
                 tail = role.removeprefix("style_reference_")
                 return ("style_reference_", int(tail)) if tail != role and tail.isdecimal() else (role, -1)

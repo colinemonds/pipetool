@@ -334,8 +334,12 @@ class Runner:
         suffix = Path(node.outputs["main"]).suffix.lower()
         if set(node.outputs) != {"main"}:
             raise ConfigError(f"{node.key}: provider requires a single main output")
-        if node.processor in {"tripo", "tripo.studio"} and (set(inputs) != {"main"} or suffix != ".glb"):
-            raise ConfigError(f"{node.key}: Tripo requires a main image input and GLB output")
+        if node.processor in {"tripo", "tripo.studio"}:
+            text = node.processor == "tripo.studio" and settings.get("prompt") is not None
+            expected = set() if text else {"main"}
+            if set(inputs) != expected or suffix != ".glb":
+                source = "a prompt with no input ports" if text else "a main image input"
+                raise ConfigError(f"{node.key}: Tripo requires {source} and GLB output")
         if node.processor in studio_operations.SCHEMAS:
             if node.processor == studio_operations.MOTION:
                 expected, extension = set(), ".motion"

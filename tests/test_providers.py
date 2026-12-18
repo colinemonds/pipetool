@@ -271,6 +271,9 @@ def test_codex_adapter_uses_explicit_home_and_tracks_session(
         source = directory / "inputs/main.glb"
         if processor == "astra":
             assert source.is_file()
+        else:
+            assert args[args.index("--enable") + 1] == "image_generation"
+            assert "Call the native image generation tool directly" in args[-1]
         code = (
             "from pathlib import Path; import json;"
             "print(json.dumps({'type':'thread.started','thread_id':'session-1'}),flush=True);"
@@ -317,6 +320,7 @@ class FakeStudio:
         schemas = {
             studio_mcp.UPLOAD: ("content_type", "size_bytes"),
             studio_mcp.GENERATE: ("model_version", "idempotency_key", "family", "texture"),
+            studio_mcp.GENERATE_TEXT: ("model_version", "idempotency_key", "family", "texture", "prompt_text"),
             studio_mcp.TASK: ("task_id",),
             studio_mcp.LOOKUP: ("creation_tool", "idempotency_key"),
             studio_mcp.EXPORT: ("source_model_id", "format", "idempotency_key"),
@@ -345,8 +349,12 @@ class FakeStudio:
                 "object_key": "temporary-object-key",
                 "required_headers": {"Content-Type": "image/png"},
             }}
-        elif name == studio_mcp.GENERATE:
-            assert args["image_key"] == "temporary-object-key"
+        elif name in {studio_mcp.GENERATE, studio_mcp.GENERATE_TEXT}:
+            if name == studio_mcp.GENERATE:
+                assert args["image_key"] == "temporary-object-key"
+            else:
+                assert args["prompt_text"] == "An original sports coupe"
+                assert "image_key" not in args
             assert args["family"] == "hd"
             assert args["model_version"] == "v3.1-20260211"
             assert args["texture"] is False
@@ -454,6 +462,18 @@ def test_studio_recovers_both_writes_without_resubmitting(tmp_path, cli, studio,
     cli("build", expected=3)
     assert [name for name, _ in studio.calls].count(operation) == 1
     assert [name for name, _ in studio.calls].count(studio_mcp.GENERATE) == 1
+
+
+def test_studio_recovers_text_to_model_without_uploading(tmp_path, cli, studio):
+    define(tmp_path, "tripo.studio", settings="    settings: {prompt: An original sports coupe}\n")
+    studio.interrupt.add(studio_mcp.GENERATE_TEXT)
+    cli("build", expected=3)
+    cli("build", expected=3)  # The recovered result needs manual approval.
+    calls = [name for name, _ in studio.calls]
+    assert calls.count(studio_mcp.GENERATE_TEXT) == 1
+    assert studio_mcp.LOOKUP in calls
+    assert studio_mcp.UPLOAD not in calls
+    assert studio.transfers == [("GET", "downloads.example.net")]
     assert cli("jobs")["jobs"][0]["state"] == "recorded"
 
 
