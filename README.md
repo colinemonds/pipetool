@@ -100,6 +100,37 @@ The local Blender processors use the same executable setting as export. Their in
 
 For character assembly, preserve mesh object names, vertex order and polygon indices in the body and face files. The processor reads the edited vertices or the corresponding named shape key. Author armor in place with all vertices weighted to bones on the base rig. If the armor has its own armature modifier, the referenced bones must share the base rig's rest transforms.
 
+## Validate production assets
+
+The four validator steps produce a JSON report on their `main` output. Add them as prerequisites of the relevant downstream steps. Pipetool gates each report automatically. A failed build includes structured findings in its `--json` output and preserves the previous publication.
+
+| Validator | Inputs | Contract |
+| --- | --- | --- |
+| `validate.weapon` | `main` model, `lod` scene, `collision` hull, `materials` library | Checks mesh geometry in meters, a `grip` Empty at the export origin, per-level triangle budgets, convex collision coverage and material library coverage. Set `length`, `length_tolerance`, `max_triangles`, `lod_levels`, `require_grip`, `grip_tolerance`, `collision_tolerance` and `require_materials` in the step or its preset as needed. |
+| `validate.skeleton` | `main` rigged GLB, `skeleton` JSON | Checks joint names, hierarchy, optional local rest matrices, inverse bind matrices and skin weights. Supports `rest_tolerance`, `bind_tolerance`, `weight_tolerance` and `allow_extra_joints`. |
+| `validate.animation` | `main` rigged GLB, `clips` GLB | Checks named joint translation, rotation and scale channels, their keyframes, clip and rig rest transforms, and joint hierarchy. Supports `required_clips`, `min_duration`, `max_duration` and `rest_tolerance`. Durations are in seconds. The clip GLB can contain animation without mesh geometry. |
+| `validate.fit` | `main` assembled Blender or GLB character, `clips` GLB | Samples clip endpoints and evenly spaced poses, then checks armor binding, surface intersections and optional minimum clearance in meters. Set `samples_per_clip` (default 5), `min_clearance`, or `require_armor`. The assembler marks armor objects. Use `armor_objects` to identify armor in an authored or older assembly. |
+
+`validate.skeleton` and `validate.animation` read embedded GLB data directly. Weapon, fit and morph checks use local Blender. Fit checks cover sampled poses, surface intersections, containment for closed body meshes, and distances from sampled mesh vertices. Use previews to judge the result in motion.
+
+A version 1 skeleton JSON declares each joint's expected parent. Give the root joint a `null` parent. You can include a 16-number, column-major glTF local rest `matrix` for any joint.
+
+```json
+{
+  "version": 1,
+  "units": "meters",
+  "up_axis": "Y",
+  "joints": {
+    "mixamorig:Hips": {"parent": null},
+    "mixamorig:Spine": {"parent": "mixamorig:Hips"}
+  }
+}
+```
+
+By default, the rig must match the complete joint list. Populate it with all required joints for production.
+
+Use `checks: [morph_compatible]` on a body or face candidate step whose `main` input is the base rig. The check compares mesh names, vertex counts, and indexed polygons before approval. It also checks authored file sources against their recipe's base rig. Preserve the correspondence of vertices as you edit the morph.
+
 ## Configure providers
 
 For online generation, put provider settings in `.pipetool.config` in the directory where you run the tool, or select a file with `--config PATH`. Use `KEY=VALUE` entries. Relative paths resolve from the config file's directory.

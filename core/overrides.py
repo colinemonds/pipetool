@@ -45,8 +45,9 @@ def files_for_result(store: Store, result: Result) -> dict[str, File]:
 
 
 class Overrides:
-    def __init__(self, store: Store):
+    def __init__(self, store: Store, *, receipts=checks.receipts):
         self.store = store
+        self.receipts = receipts
 
     @staticmethod
     def path(node: Node, relative: str) -> Path:
@@ -314,7 +315,7 @@ class Overrides:
             path = Path(temporary) / "proposal"
             path.write_bytes(proposal)
             effective = candidate_outputs | {port: File.read(path)}
-            reports = checks.receipts(node.checks, inputs, effective)
+            reports = self.receipts(node.checks, inputs, effective)
             _, result = self.store.record(
                 node.key, descriptor, {"main": path}, kind="reconciliation", persistent=True
             )

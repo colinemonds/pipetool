@@ -9,6 +9,8 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from processors import blender
+from validators import native
+from validators.contract import NATIVE as NATIVE_VALIDATORS
 
 
 class CopySettings(BaseModel):
@@ -61,9 +63,9 @@ PROCESSORS = {
         name: Processor(settings=settings, inputs=frozenset(required | optional), run=blender.run)
         for name, (settings, required, optional, _) in blender.OPERATIONS.items()
     },
+    **{
+        name: Processor(settings=settings, inputs=frozenset(required | optional), run=native.run)
+        for name, (settings, required, optional, _) in NATIVE_VALIDATORS.items()
+    },
     **{name: Processor(generative=True) for name in ("imagegen", "tripo", "tripo.rig", "astra")},
-    **{name: Processor() for name in (
-        "validate.weapon",
-        "validate.skeleton", "validate.animation", "validate.fit",
-    )},
 }

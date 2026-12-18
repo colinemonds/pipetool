@@ -12,10 +12,12 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from processors import formats
+from validators.contract import BLENDER as VALIDATION_OPERATIONS
 
 
 EXPORT_SCRIPT = Path(__file__).with_name("blender_export.py")
 PROCESS_SCRIPT = Path(__file__).with_name("blender_process.py")
+VALIDATION_SCRIPT = Path(__file__).parent.parent / "validators" / "blender_checks.py"
 BLEND_INPUT_PORTS = frozenset({"body", "face", "materials"})
 
 
@@ -73,7 +75,7 @@ OPERATIONS = {
     "blender.materials": (MaterialSettings, {"main"}, set(), {".blend"}),
     "blender.character": (CharacterSettings, {"main", "body", "face"}, {"armor"}, {".blend"}),
     "blender.preview": (PreviewSettings, {"main"}, set(), {".png"}),
-}
+} | VALIDATION_OPERATIONS
 
 
 class BlenderUnavailable(ValueError):
@@ -112,11 +114,14 @@ def export_glb(inputs: dict[str, Path], outputs: dict[str, Path], executable: st
 
 
 def run(processor: str, inputs: dict[str, Path], settings: dict, outputs: dict[str, Path], executable: str) -> None:
+    validation = processor in VALIDATION_OPERATIONS or processor == "morph_compatible"
     sources = {}
     for port, path in inputs.items():
         with path.open("rb") as stream:
             header = stream.read(8)
-        if port not in BLEND_INPUT_PORTS and header.startswith(b"glTF") and formats.glb(path):
+        if port == "clips" and header.startswith(b"glTF"):
+            suffix = ".glb"
+        elif port not in BLEND_INPUT_PORTS and header.startswith(b"glTF") and formats.glb(path):
             suffix = ".glb"
         elif header.startswith((b"BLENDER", b"\x1f\x8b", b"\x28\xb5\x2f\xfd")):
             suffix = ".blend"
@@ -132,7 +137,8 @@ def run(processor: str, inputs: dict[str, Path], settings: dict, outputs: dict[s
     exported = target.parent / f"result{suffix}"
     script, arguments = (
         (EXPORT_SCRIPT, [json.dumps(sources), str(exported)]) if processor == "blender.export" else
-        (PROCESS_SCRIPT, [processor, json.dumps(sources), json.dumps(settings), str(exported)])
+        (VALIDATION_SCRIPT if validation else PROCESS_SCRIPT,
+         [processor, json.dumps(sources), json.dumps(settings), str(exported)])
     )
     executable = shutil.which(executable) or executable
     try:
@@ -145,7 +151,9 @@ def run(processor: str, inputs: dict[str, Path], settings: dict, outputs: dict[s
         )
     except subprocess.TimeoutExpired as error:
         raise ValueError(f"{processor} timed out after 10 minutes") from error
-    if result.returncode or not exported.is_file() or not formats.valid_output(exported, exported.name):
+    if result.returncode or not exported.is_file() or (
+        not validation and not formats.valid_output(exported, exported.name)
+    ):
         details = (result.stdout + "\n" + result.stderr).strip().splitlines()
         raise ValueError(f"{processor} did not produce a valid {suffix} file" + (
             "\n" + "\n".join(details[-15:]) if details else ""

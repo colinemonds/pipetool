@@ -244,6 +244,7 @@ def attach_armor(objects, rig):
         obj.matrix_world = world
         modifier = modifiers[0] if modifiers else obj.modifiers.new("Armature", "ARMATURE")
         modifier.object = rig
+        obj["pipetool_role"] = "armor"
     for obj in objects:
         if obj not in armor_meshes:
             bpy.data.objects.remove(obj, do_unlink=True)
