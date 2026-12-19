@@ -46,7 +46,7 @@ class Blender:
             raise ValueError("Blender did not report its version")
         return result.stdout.splitlines()[0]
 
-    def run(self, script, output, *args):
+    def run(self, script, output, *args, cwd=None):
         if not self.executable:
             raise ValueError("Blender is unavailable. Install it on PATH or set BLENDER_EXECUTABLE.")
         env = {key: os.environ[key] for key in (
@@ -58,7 +58,7 @@ class Blender:
             result = subprocess.run(
                 [self.executable, "-b", "-noaudio", "--factory-startup", "--disable-autoexec",
                  "--python-exit-code", "1", "--python", str(script), "--", *map(str, args)],
-                env=env, capture_output=True, text=True, timeout=300,
+                cwd=cwd, env=env, capture_output=True, text=True, timeout=300,
             )
         except subprocess.TimeoutExpired:
             raise ValueError("Blender timed out") from None

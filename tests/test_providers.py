@@ -23,6 +23,8 @@ from core.jobs import Jobs
 from core.paths import WorkspacePaths
 from core.store import Store
 from generators import codex, openrouter, studio_mcp, studio_operations, studio_transport, tripo
+from processors import formats
+from processors.blender import blender
 
 
 def png():
@@ -387,6 +389,109 @@ def test_codex_adapter_uses_explicit_home_and_tracks_session(
     cli("approve", "one", "--step", "model", "--candidate", record["candidate"])
     cli("build", "--offline")
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("with_model, with_reference, recover", [
+    (False, False, False), (False, True, True), (True, True, False),
+])
+def test_astra_script_rebuilds_mesh_offline(tmp_path, cli, monkeypatch, with_model, with_reference, recover):
+    if not blender.executable:
+        pytest.skip("Blender is unavailable")
+    asset = define(tmp_path, "astra", output="mesh.py", check="file_nonempty")
+    source_ports = ""
+    model_port = ""
+    if with_model:
+        (asset / "source.glb").write_bytes(glb())
+        source_ports += "      main: {file: assets/one/source.glb}\n"
+        model_port = "      model: {file: assets/one/source.glb}\n"
+    if with_reference:
+        (asset / "reference.png").write_bytes(png())
+        source_ports += "      reference: {file: assets/one/reference.png}\n"
+    bindings = f"    inputs:\n{source_ports}" if source_ports else ""
+    recipe = tmp_path / "pipeline/recipes/sample.yaml"
+    recipe.write_text(
+        "version: 1\ntype: sample\ntargets: [model]\nsteps:\n"
+        "  script:\n    uses: astra\n    settings: {prompt: Export a cube}\n"
+        f"    outputs: {{main: scripts/mesh.py}}\n{bindings}"
+        "  model:\n    uses: blender.run_script\n    inputs:\n"
+        "      script: {step: script, output: main}\n"
+        f"{model_port}    outputs: {{main: mesh.glb}}\n    checks: [glb_readable]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".pipetool.config").write_text(f'CODEX_EXECUTABLE="{sys.executable}"\n', encoding="utf-8")
+    script = (
+        "from pathlib import Path\nimport sys\nimport bpy\n"
+        "output, *args = sys.argv[sys.argv.index('--') + 1:]\n"
+        f"assert bool(args) is {with_model!r}\n"
+        "if args:\n"
+        "    assert args[0] == '--model' and Path(args[1]).suffix == '.glb'\n"
+        "    assert Path(args[1]).read_bytes().startswith(b'glTF')\n"
+        "bpy.ops.export_scene.gltf(filepath=output, export_format='GLB', use_selection=True)\n"
+    )
+    spawn = subprocess.Popen
+    calls = []
+
+    def fake(args, **kwargs):
+        if "--output-last-message" not in args:
+            return spawn(args, **kwargs)
+        calls.append(args)
+        directory = kwargs["cwd"]
+        response = Path(args[args.index("--output-last-message") + 1])
+        assert ("--image" in args) is with_reference
+        if with_reference:
+            attached = Path(args[args.index("--image") + 1])
+            assert attached.read_bytes() == png()
+        assert (directory / "inputs/main.glb").exists() is with_model
+        assert "Export a cube" in args[-1]
+        assert "scripts/mesh.py" in args[-1]
+        relative = "outputs/scripts/mesh.py"
+        code = (
+            "from pathlib import Path\nimport json\n"
+            "print(json.dumps({'type': 'thread.started', 'thread_id': 'session-1'}))\n"
+        )
+        if recover:
+            code += "raise SystemExit(1)\n"
+        else:
+            code += (
+                f"Path({relative!r}).write_text({script!r}, encoding='utf-8')\n"
+                f"Path({str(response)!r}).write_text(json.dumps({{'output': {relative!r}}}))\n"
+                "print(json.dumps({'type': 'turn.completed'}))\n"
+            )
+        return spawn([sys.executable, "-c", code], **kwargs)
+
+    monkeypatch.setattr(codex.subprocess, "Popen", fake)
+    cli("build", "--offline", expected=3)
+    assert not calls
+    cli("build", expected=3)
+    if recover:
+        job = cli("jobs")["jobs"][0]
+        recovered = tmp_path / "recovered.py"
+        recovered.write_text("invalid python !", encoding="utf-8")
+        command = ("reconcile", "one", "--step", "script", "--job", job["request_id"],
+                   "--output", str(recovered))
+        cli(*command, expected=4)
+        recovered.write_text(script, encoding="utf-8")
+        cli(*command)
+        cli("build", "--offline", expected=3)
+
+    model = asset / "model/generated/mesh.glb"
+    assert not model.exists()
+    candidate = cli("review")["candidates"][0]
+    cli("approve", "one", "--step", "script", "--candidate", candidate["candidate"])
+    cli("build", "--offline")
+    assert (asset / "script/generated/scripts/mesh.py").read_text(encoding="utf-8") == script
+    assert formats.glb(model)
+    cli("validate")
+    if not with_model and not with_reference:
+        original = model.read_bytes()
+        recipe.write_text(
+            recipe.read_text(encoding="utf-8").replace("main: mesh.glb", "main: replay.glb"),
+            encoding="utf-8",
+        )
+        cli("build", "--offline")
+        assert model.with_name("replay.glb").read_bytes() == original
+    assert len(calls) == 1
+
 
 class FakeStudio:
     def __init__(self):

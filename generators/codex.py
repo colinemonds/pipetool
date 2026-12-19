@@ -7,7 +7,7 @@ import shutil
 import subprocess
 from threading import Thread
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from generators.tripo import ProviderFailed, ProviderUnavailable, SubmissionUncertain
 from processors.formats import valid_output
@@ -29,7 +29,50 @@ class AstraSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     model: str = Field(default=ASTRA_MODEL, min_length=1)
-    instructions: str = ""
+    instructions: str = Field(default="", validation_alias=AliasChoices("instructions", "prompt"))
+
+
+def astra_prompt(directory, staged, target, instructions):
+    source = staged.get("main")
+    if source is not None and (
+        source.suffix not in {".glb", ".blend"} or not valid_output(source, source.name)
+    ):
+        raise ProviderFailed("Astra requires a valid staged GLB or Blender file on main")
+
+    relative = target.relative_to(directory).as_posix()
+    brief = json.dumps(instructions, ensure_ascii=False)
+    reference = "Use the attached image as visual guidance. " if "reference" in staged else ""
+    if target.suffix.lower() == ".py":
+        goal = (
+            f"Edit the staged model {source.relative_to(directory).as_posix()}."
+            if source is not None else "Create a new mesh in a clean Blender scene."
+        )
+        model = (
+            "The output path is followed by --model and the path to the input GLB or Blender file. "
+            "Import or open that file from the supplied path. "
+            if source is not None else ""
+        )
+        return (
+            f"{goal} {reference}Write the Blender Python script that produces the mesh to "
+            f"{relative} and report that script path in the response. "
+            "The script will run in background Blender with factory startup settings. Read "
+            "arguments from sys.argv after the -- separator. The first argument is the absolute "
+            "output path. Save an uncompressed .blend or export a self-contained .glb according "
+            f"to that path's suffix. {model}"
+            "Use Blender's bundled Python and bpy. Pack any external data in the result. "
+            "Use only declared inputs and make the result deterministic. Preserve staged inputs "
+            "and keep any testing inside this job directory. "
+            f"Mesh brief: {brief}"
+        )
+
+    if source is None:
+        raise ProviderFailed("Astra requires a staged model for direct mesh output")
+    return (
+        f"Use Blender to edit the staged model {source.relative_to(directory).as_posix()}. "
+        f"{reference}Write the result to {relative} and report that path in the response. Preserve the staged "
+        "input and keep all changes inside this job directory. For a .blend output save an "
+        f"uncompressed Blender file. Edit instructions: {brief}"
+    )
 
 
 class Codex:
@@ -85,15 +128,11 @@ class Codex:
                 f"Image brief: {json.dumps(brief, ensure_ascii=False)}"
             )
         else:
-            if not valid_output(staged["main"], staged["main"].name):
-                raise ProviderFailed("Astra requires a valid staged GLB or Blender file")
-            source = staged["main"].relative_to(directory).as_posix()
-            prompt = (
-                f"Use Blender to edit the staged model {source}. Write the result to {relative} "
-                "and report that path in the response. Preserve the staged input and keep all changes "
-                "inside this job directory. For a .blend output save an uncompressed Blender file. "
-                f"Edit instructions: {json.dumps(settings['instructions'], ensure_ascii=False)}"
-            )
+            if reference := staged.get("reference"):
+                if reference.suffix not in {".png", ".jpg", ".webp"}:
+                    raise ProviderFailed("Astra reference must be PNG, JPEG or WebP")
+                args.extend(["--image", str(reference)])
+            prompt = astra_prompt(directory, staged, target, settings["instructions"])
         # Codex's --image accepts multiple values and would consume the prompt.
         args.extend(["--", prompt])
         try:

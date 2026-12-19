@@ -91,7 +91,9 @@ For example, connect a rig and a generated clip in the recipe's `steps` mapping.
 
 The `.motion` file holds Studio's original clip bytes. The retarget processor uses the motion ID saved with the approved candidate. Where an approved Studio model supplies the same bytes as the input, the next Studio processor uses its recorded model ID. Authored or edited GLBs are imported into Studio first. Generated outputs default to manual approval, so approve upstream candidates before building dependent steps.
 
-The `imagegen` and `astra` processors run `codex exec`. Install Codex CLI and authenticate the account to use. Set `CODEX_HOME` in `.pipetool.config` to select an existing authenticated configuration. An empty value uses Codex's default home. `CODEX_EXECUTABLE` accepts a path or a command name on `PATH`. An empty value uses `codex`. Reference generation requires the image generation capability on that account. Astra takes a GLB or Blender file and edit instructions, and can write GLB or an uncompressed Blender file. Blender must be available to Codex for edits that use it.
+The `imagegen` and `astra` processors run `codex exec`. Install Codex CLI and authenticate the account to use. Set `CODEX_HOME` in `.pipetool.config` to select an existing authenticated configuration. An empty value uses Codex's default home. `CODEX_EXECUTABLE` accepts a path or a command name on `PATH`. An empty value uses `codex`. Reference generation requires the image generation capability on that account.
+
+To generate a mesh from a prompt, declare a `.py` Astra output and put the brief in `settings.prompt` or `settings.instructions`. Add a `reference` image input for visual guidance. Review the script before approval and link it to `blender.run_script` to build the mesh offline. Direct GLB or Blender output uses a GLB or Blender file on Astra's `main` input. See the [script and mesh recipe](../../README.md#generate-a-blender-script-with-astra).
 
 ```powershell
 uv run python pipeline.py jobs

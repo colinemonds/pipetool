@@ -53,6 +53,30 @@ uv run --project pipetool python pipetool/pipeline.py validate hello
 
 The build writes `hello.txt` under `pipeline/assets/hello/message/generated/` and publishes the passing release under `pipeline/build/hello/`.
 
+## Generate a Blender script with Astra
+
+Declare a `.py` output to have Astra produce Blender code as a reviewable pipeline artifact. Link that output to `blender.run_script` to build the mesh offline with Blender on `PATH` or the `BLENDER_EXECUTABLE` environment variable.
+
+```yaml
+  mesh_script:
+    uses: astra
+    settings:
+      prompt: Create a low-poly galvanized conduit bracket with two mounting holes.
+    outputs: {main: bracket.py}
+  mesh:
+    uses: blender.run_script
+    inputs:
+      script: {step: mesh_script, output: main}
+    outputs: {main: bracket.glb}
+    checks: [glb_readable]
+```
+
+In the recipe, include `mesh` in `targets`. For visual guidance, add a `reference` input to `mesh_script` and bind it to a PNG, JPEG or WebP. To edit an existing mesh through a script, bind its GLB or Blender file to Astra's `main` input and to `blender.run_script`'s `model` input. Astra also accepts `settings.instructions` in place of `settings.prompt`. Recipes can still request direct GLB or Blender output when Astra has a `main` model.
+
+Review the generated Python before approving the candidate. Blender runs it as local code. After approval, run `build ASSET --offline` to produce the mesh. The script can also be the output of a separate asset, linked through an `asset` binding.
+
+The script receives the absolute output path as the first argument after `--` in `sys.argv`. With a `model` input it also receives `--model <path>`. Start from the appropriate scene and write a self-contained `.glb` or uncompressed `.blend` at the supplied path. Use declared inputs and fixed random seeds for reproducible builds. The processor fingerprints script and model bytes and the Blender version.
+
 ## Generate a mesh LOD with Blender
 
 Use `blender.lod` to reduce a self-contained GLB or Blender scene to a triangle budget. Install Blender with glTF support on PATH or set the `BLENDER_EXECUTABLE` environment variable. This processor runs offline and works with the stock CLI and dashboard.

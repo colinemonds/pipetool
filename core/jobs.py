@@ -20,6 +20,7 @@ from generators.codex import Codex
 from generators.openrouter import PROCESSOR as OPENROUTER_IMAGEGEN, OpenRouter
 from generators import studio_mcp, studio_operations
 from generators.tripo import ProviderFailed, ProviderUnavailable, SubmissionUncertain, Tripo
+from processors.blender_script import valid_script
 from processors.formats import valid_output
 
 
@@ -37,6 +38,14 @@ def remote_id(value) -> bool:
 
 def active_job(job: dict, fp: str) -> bool:
     return job["state"] in ACTIVE and (job["state"] != "prepared" or job["fingerprint"] == fp)
+
+
+def valid_provider_output(processor: str, path: Path, filename: str) -> bool:
+    if processor == "astra" and Path(filename).suffix.lower() == ".py":
+        return valid_script(path)
+    if processor in studio_operations.SCHEMAS:
+        return studio_operations.valid_result(processor, path, filename)
+    return valid_output(path, filename)
 
 
 class Jobs:
@@ -116,7 +125,7 @@ class Jobs:
                     }:
                         raise ConfigError("only an interrupted Codex job can import a recovered file")
                     filename = job.get("output_filename")
-                    if not filename or not valid_output(recovered, filename):
+                    if not filename or not valid_provider_output(job["processor"], recovered, filename):
                         raise ArtifactError("the recovered file does not match the provider output format")
                     output = confined(path.parent, f"outputs/{filename}")
                     item = File.read(recovered)
@@ -192,12 +201,9 @@ class Jobs:
                 raise BlockedError("offline mode cannot start or poll a provider job")
             with wait():
                 self.work(path, job, descriptor, inputs, output, studio_sources)
-        verify = (
-            lambda path, name: studio_operations.valid_result(descriptor.processor, path, name)
-        ) if descriptor.processor in studio_operations.SCHEMAS else valid_output
         if (
             not output.is_file() or output.is_symlink() or output.resolve() != output
-            or not verify(output, descriptor.outputs["main"])
+            or not valid_provider_output(descriptor.processor, output, descriptor.outputs["main"])
         ):
             self.transition(path, job, "failed")
             raise ArtifactError(f"provider job {job['request_id']} produced an invalid output")

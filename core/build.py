@@ -24,7 +24,7 @@ from core.store import (
 )
 from processors import local
 from generators import codex, openrouter, studio_mcp, studio_operations, tripo
-from processors import formats
+from processors import blender_script, formats
 
 READY = {"source", "alias", "current", "reuse", "restore", "built"}
 ISSUE_CODES = {"failed": 4, "invalid": 2, "blocked": 3}
@@ -194,6 +194,12 @@ class Runner:
                 if studio_sources:
                     dependencies["studio_sources"] = fingerprint(studio_sources)
         else:
+            if node.processor == blender_script.PROCESSOR and (
+                "script" not in inputs or inputs.keys() - {"script", "model"}
+                or set(node.outputs) != {"main"}
+                or Path(node.outputs["main"]).suffix.lower() not in blender_script.MESH_SUFFIXES
+            ):
+                raise ConfigError(f"{node.key}: expected script, optional model and one GLB or Blender output")
             dependencies = {"processor_script": self.script_hash}
         revision = processor.revision() if callable(processor.revision) else processor.revision
         descriptor = Descriptor(
@@ -359,10 +365,11 @@ class Runner:
                 raise ConfigError(f"{node.key}: {node.processor} requires {ports} and a {extension} output")
         if node.processor in IMAGE_PROCESSORS and (suffix != ".png" or not settings["prompt"].strip()):
             raise ConfigError(f"{node.key}: image generation requires a prompt and PNG output")
-        if node.processor == "astra" and (
-            set(inputs) != {"main"} or suffix not in {".glb", ".blend"} or not settings["instructions"].strip()
-        ):
-            raise ConfigError(f"{node.key}: Astra requires a main model, instructions and GLB or Blender output")
+        if node.processor == "astra":
+            if not settings["instructions"].strip() or inputs.keys() - {"main", "reference"}:
+                raise ConfigError(f"{node.key}: Astra requires a prompt and accepts only main and reference inputs")
+            if suffix != ".py" and (suffix not in blender_script.MESH_SUFFIXES or "main" not in inputs):
+                raise ConfigError(f"{node.key}: Astra requires a .py output or a main model with GLB or Blender output")
 
     def studio_sources(self, node: Node, inputs: dict[str, File], settings: dict) -> dict[str, str]:
         sources = {}
@@ -523,7 +530,7 @@ class Runner:
         self, node: Node, prepared: Prepared, connection: sqlite3.Connection, *,
         persistent: bool = False,
     ) -> Result:
-        processor = local.PROCESSORS[node.processor]
+        processor = PROCESSORS[node.processor]
         descriptor = prepared.descriptor
         scratch = confined(self.graph.paths.cache_root, "tmp")
         scratch.mkdir(parents=True, exist_ok=True)

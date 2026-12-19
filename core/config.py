@@ -19,10 +19,16 @@ from generators.openrouter import PROCESSOR as OPENROUTER_IMAGEGEN, OpenRouterIm
 from generators.studio_mcp import StudioSettings
 from generators.studio_operations import SCHEMAS as STUDIO_OPERATIONS
 from generators.tripo import TripoSettings
+from processors import blender_script
 from processors.local import PROCESSORS as LOCAL_PROCESSORS, Processor
 
 PROCESSORS = LOCAL_PROCESSORS | {
     name: Processor(generative=True) for name in (OPENROUTER_IMAGEGEN, "tripo.studio", *STUDIO_OPERATIONS)
+} | {
+    blender_script.PROCESSOR: Processor(
+        revision=blender_script.revision, settings=blender_script.ScriptSettings,
+        run=blender_script.run,
+    ),
 }
 IMAGE_PROCESSORS = {"imagegen", OPENROUTER_IMAGEGEN}
 PROVIDER_SETTINGS = {
