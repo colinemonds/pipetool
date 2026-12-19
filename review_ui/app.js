@@ -7,6 +7,7 @@ let state = {candidates: [], stages: [], jobs: [], issues: []};
 let selection = "";
 let detailKey = "";
 let candidateListKey = null;
+let stageTableKey = null;
 let pending = "";
 let refreshing = false;
 let refreshAgain = false;
@@ -139,11 +140,43 @@ function showCandidates() {
 }
 
 function showStages() {
-  const stages = state.stages.filter(item => item.asset === element("asset").value);
+  const asset = element("asset").value;
+  const stages = state.stages.filter(item => item.asset === asset);
   updateOptions(element("stage"), stages.map(item => [item.step, item.step]));
-  element("build").disabled = !!pending || !element("asset").value;
+  element("build").disabled = !!pending || !asset;
   const selected = stages.find(item => item.step === element("stage").value);
   element("regenerate").disabled = !!pending || !selected || ["source", "alias"].includes(selected.action);
+}
+
+function stageRow(values, outputs) {
+  const tr = row(values);
+  const cell = tr.insertCell();
+  if (!outputs.length) return tr;
+
+  const [asset, step] = values;
+  const label = asset + " / " + step;
+  const controls = document.createElement("div");
+  controls.className = "stage-output";
+  const select = document.createElement("select");
+  select.setAttribute("aria-label", "Output for " + label);
+  updateOptions(select, outputs.map((item, index) => [String(index), item.filename]));
+  select.hidden = outputs.length === 1;
+  if (outputs.length > 1) {
+    const main = outputs.findIndex(item => item.action === "open-stage" && item.output === "main");
+    if (main !== -1) select.value = String(main);
+  }
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = "Open";
+  button.title = "Open in default app";
+  button.setAttribute("aria-label", "Open " + label + " in default app");
+  button.addEventListener("click", () => {
+    const {action, output} = outputs[Number(select.value)];
+    act({action, asset, step, output}, "Opening output", button);
+  });
+  controls.append(select, button);
+  cell.append(controls);
+  return tr;
 }
 
 function showPipeline() {
@@ -151,9 +184,14 @@ function showPipeline() {
   updateOptions(element("asset"), assets.map(asset => [asset, asset]));
   showStages();
   element("stage-count").textContent = state.stages.filter(item => !readyStates.has(item.action)).length;
-  updateTable("stages", state.stages.map(item => row([
-    item.asset, item.step, item.pending.length ? "Awaiting review" : item.action, item.reason,
-  ])), 4, "No pipeline stages.");
+  const rows = state.stages.map(item => [
+    [item.asset, item.step, item.pending.length ? "Awaiting review" : item.action, item.reason],
+    item.open_outputs,
+  ]);
+  const key = JSON.stringify(rows);
+  if (key === stageTableKey) return;
+  stageTableKey = key;
+  updateTable("stages", rows.map(([values, outputs]) => stageRow(values, outputs)), 5, "No pipeline stages.");
 }
 
 function showJobs() {
@@ -208,15 +246,15 @@ async function refresh(force = false) {
   }
 }
 
-async function act(data, label) {
-  const mutating = data.action !== "open";
+async function act(data, label, button = null) {
+  const mutating = !button;
   if (mutating) {
     if (pending) return;
     pending = label;
     showStages();
     showCandidate();
   } else {
-    element("open").disabled = true;
+    button.disabled = true;
   }
   feedback(label + "…");
   try {
@@ -228,9 +266,12 @@ async function act(data, label) {
     const details = [
       ...result.issues.map(issue => (issue.step ? issue.step + ": " : "") + issue.message),
       ...(result.candidates ?? []).flatMap(candidate => candidate.opened ? [candidate.opened.path] : []),
+      ...(result.opened ? [result.opened] : []),
     ];
     const summary = {
       open: "Opened review copy", approve: "Candidate approved", reject: "Candidate rejected",
+      "open-build": "Opened built asset",
+      "open-stage": "Opened stage output",
       build: "Build complete", regenerate: "Candidate generated",
     }[data.action];
     feedback(
@@ -245,8 +286,10 @@ async function act(data, label) {
       showStages();
       showCandidate();
       refresh(true);
+    } else if (data.action === "open") {
+      showCandidate();
     } else {
-      element("open").disabled = false;
+      button.disabled = false;
     }
   }
 }
@@ -263,7 +306,10 @@ function reviewAction(action) {
     if (reason === null) return;
     data.reason = reason;
   }
-  act(data, {open: "Opening artifact", approve: "Approving candidate", reject: "Rejecting candidate"}[action]);
+  act(
+    data, {open: "Opening artifact", approve: "Approving candidate", reject: "Rejecting candidate"}[action],
+    action === "open" ? element("open") : null,
+  );
 }
 
 function pipelineAction(action) {

@@ -77,7 +77,9 @@ The budget defaults to 200,000 triangles and applies to the meshes in the active
 uv run --project pipetool python pipetool/review_gui.py
 ```
 
-The dashboard shows build and provider job status, previews images, and lets you approve or reject candidates. On the command line, use `review` to list pending candidates, `review ASSET --step STEP --candidate CANDIDATE --open` to open an output, and `approve` or `reject` with the same asset, step, and candidate. Run `build` after approval to rebuild dependent steps and publish passing releases.
+The dashboard shows build and provider job status, previews images, and lets you approve or reject candidates. In the Pipeline view, click **Open** on a stage row to open its current output in the system’s default application. A row can also open an output from the latest published build when a current stage output is unavailable. Use the row’s picker when a stage has multiple outputs.
+
+On the command line, use `review` to list pending candidates, `review ASSET --step STEP --candidate CANDIDATE --open` to open an output, and `approve` or `reject` with the same asset, step, and candidate. Run `build` after approval to rebuild dependent steps and publish passing releases.
 
 Use `status`, `explain ASSET`, and `dependents ASSET` to inspect work. Use `edit ASSET --step STEP` to start a tracked manual edit, `conflicts` to find edits whose bases changed, and `restore ASSET --offline` to recover a published release from versioned artifacts. Add `--json` for structured output or run `pipeline.py --help` for the full command list.
 

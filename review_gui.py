@@ -14,7 +14,11 @@ from threading import Lock
 from urllib.parse import urlsplit
 import webbrowser
 
-from core.config import ConfigError, asset_id, identifier
+from core.config import ConfigError, asset_id, confined, identifier
+from core.paths import WorkspacePaths
+from core.release import Releases
+from core.review import open_in_default_app, review_copy
+from core.store import ArtifactError, File
 
 TOOL_ROOT = Path(__file__).resolve().parent
 STATIC = {
@@ -29,12 +33,24 @@ IMAGES = {
 
 
 class Dashboard:
-    def __init__(self, config=None):
+    def __init__(self, config=None, *, repo_root=TOOL_ROOT.parent):
         self.command = [sys.executable, str(TOOL_ROOT / "pipeline.py"), "--json"]
         if config is not None:
             self.command.extend(["--config", str(config)])
+        self.paths = WorkspacePaths(repo_root)
+        self.releases = Releases(self.paths)
         self.operation = Lock()
         self.previews = {}
+
+    def built_outputs(self, asset: str) -> dict[str, Path]:
+        release = self.releases.metadata(asset)
+        if release is None:
+            return {}
+        root = self.releases.snapshot_path(asset, release["revision"])
+        return {
+            filename: path for filename in release["targets"]
+            if (path := confined(root, filename)).is_file()
+        }
 
     def cli(self, *args):
         process = subprocess.run(
@@ -64,19 +80,60 @@ class Dashboard:
                 ("asset", "step", "candidate", "kind", "created_at", "stale", "comparison_issue",
                  "checks", "current_checks", "selected", "input_changes")
             } | {"outputs": outputs})
+        published = {}
+        issues = review["issues"] + plan["issues"] + jobs["issues"]
+        for publication in plan.get("publications", ()):
+            asset = publication["asset"]
+            try:
+                for output in self.built_outputs(asset):
+                    step, filename = output.split("/", 1)
+                    published.setdefault((asset, step), []).append({
+                        "action": "open-build", "output": output, "filename": filename,
+                    })
+            except (ArtifactError, ConfigError, OSError) as error:
+                issues.append({"asset": asset, "message": str(error)})
+        stages = plan["actions"]
+        for stage in stages:
+            files = stage.pop("output_files", {})
+            stage["open_outputs"] = [
+                {"action": "open-stage", "output": port, "filename": file["filename"]}
+                for port, file in files.items()
+            ] or published.get((stage["asset"], stage["step"]), [])
         self.previews = previews
         return {
-            "candidates": candidates, "stages": plan["actions"], "jobs": jobs.get("jobs", []),
-            "issues": review["issues"] + plan["issues"] + jobs["issues"],
+            "candidates": candidates, "stages": stages, "jobs": jobs.get("jobs", []), "issues": issues,
         }
 
     def act(self, data):
         command = data.get("action")
-        if command not in ("open", "approve", "reject", "build", "regenerate"):
+        if command not in ("open", "open-build", "open-stage", "approve", "reject", "build", "regenerate"):
             raise ConfigError("Unknown dashboard action.")
         if not isinstance(data.get("asset"), str):
             raise ConfigError("Select an asset.")
         asset = asset_id(data["asset"])
+        if command in ("open-build", "open-stage"):
+            output = data.get("output")
+            if not isinstance(output, str):
+                raise ConfigError("Select a built output.")
+            if command == "open-build":
+                path = self.built_outputs(asset).get(output)
+                if path is None:
+                    raise ConfigError("The published output is unavailable.")
+            else:
+                step = identifier(data.get("step"))
+                plan = self.cli("plan", asset)
+                files = next((
+                    entry.get("output_files", {}) for entry in plan["actions"]
+                    if entry["asset"] == asset and entry["step"] == step
+                ), {})
+                if output not in files:
+                    raise ConfigError("The current stage output is unavailable.")
+                path = review_copy(self.paths.cache_root, {
+                    port: (file["filename"], File(Path(file["path"]), file["sha256"], file["size"]))
+                    for port, file in files.items()
+                }, output)
+            open_in_default_app(path)
+            return {"status": "ok", "issues": [], "opened": str(path)}
         if command in ("build", "regenerate"):
             args = [command, asset]
             if command == "regenerate":
