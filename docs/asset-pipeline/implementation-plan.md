@@ -125,6 +125,10 @@ Use temporary repositories and mock providers in routine tests. Keep live reques
 4. Publish a content-addressed asset snapshot after all targets and prerequisites pass together. Preserve target bytes and provenance offline, including effective human edits. Install the release before committing its snapshot, then update the current pointer. Restore published releases from the lockfile after deleting local build output and cache.
 5. Test stale and failed approval, A → B → A selection, rejection across rebuilds, all conflict resolutions, and last-passing release recovery.
 
+#### Possible follow-up for Astra previews
+
+Evaluate a combined review for a pending Astra Blender script and the mesh it produces. Render the preview in an isolated Blender process without promoting the candidate. Keep the script and its preview tied to the same input hashes. Allow reviewers to reject the preview and regenerate the script that produced it while keeping the previous selection active.
+
 ### Milestone 4. Provider execution
 
 The job runner, Tripo REST and Studio MCP adapters, and Codex adapters are implemented and covered by offline tests. Authenticated smoke tests will verify the provider accounts and image generation capability.
