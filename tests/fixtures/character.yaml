@@ -48,7 +48,7 @@ steps:
         step: rigging
         output: main
       skeleton:
-        file: skeleton.json
+        file: assets/characters/human_base/skeleton.json
     outputs:
       main: skeleton-report.json
   motion:
@@ -58,7 +58,7 @@ steps:
         step: rigging
         output: main
       clips:
-        file: animations.glb
+        file: assets/characters/bandit_01/animations.glb
     outputs:
       main: motion-report.json
   body:
@@ -105,7 +105,7 @@ steps:
         step: assembly
         output: main
       clips:
-        file: animations.glb
+        file: assets/characters/bandit_01/animations.glb
     outputs:
       main: fit-report.json
   export:

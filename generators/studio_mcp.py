@@ -1,4 +1,4 @@
-"""Tripo Studio image-to-model and GLB export via direct MCP calls."""
+"""Tripo Studio image-to-model, text-to-model and GLB export via MCP."""
 
 import asyncio
 import json
@@ -17,11 +17,13 @@ from processors.formats import jpeg, png
 
 UPLOAD = "tripo_create_image_upload_grant"
 GENERATE = "tripo_image_to_model"
+GENERATE_TEXT = "tripo_text_to_model"
 TASK = "tripo_get_model_task"
 LOOKUP = "tripo_get_model_task_by_idempotency_key"
 EXPORT = "tripo_export_model"
 EXPORT_RECORD = "tripo_get_model_export"
-TOOLS = {UPLOAD, GENERATE, TASK, LOOKUP, EXPORT, EXPORT_RECORD}
+MODEL_TOOLS = {TASK, LOOKUP, EXPORT, EXPORT_RECORD}
+TOOLS = MODEL_TOOLS | {UPLOAD, GENERATE}
 FAILED = {"fail", "failed", "error", "cancel", "cancelled", "canceled", "expire", "expired"}
 SUCCEEDED = {"success", "succeeded", "completed"}
 POLL_ATTEMPTS = 45
@@ -34,11 +36,17 @@ class StudioSettings(BaseModel):
     texture: bool = False
     pbr: bool | None = None
     face_limit: int | None = Field(default=None, gt=0)
+    prompt: str | None = Field(default=None, min_length=1, max_length=2000)
+    delight: bool | None = None
 
     @model_validator(mode="after")
     def pbr_requires_texture(self):
         if self.pbr and not self.texture:
             raise ValueError("pbr requires texture=true")
+        if self.delight and not self.texture:
+            raise ValueError("delight requires texture=true")
+        if self.prompt is not None and not self.prompt.strip():
+            raise ValueError("prompt requires non-whitespace text")
         return self
 
 
@@ -139,7 +147,10 @@ async def catalogue(auth: Path, *, login: bool = False, print_url: bool = False)
         return {
             "tools": sorted(tools.schemas),
             "missing_tools": sorted(TOOLS - tools.schemas.keys()),
-            "input_schemas": {name: tools.schemas[name] for name in sorted(TOOLS & tools.schemas.keys())},
+            "input_schemas": {
+                name: tools.schemas[name]
+                for name in sorted((TOOLS | {GENERATE_TEXT}) & tools.schemas.keys())
+            },
         }
 
 
@@ -232,29 +243,36 @@ async def wait_for_task(tools, task_id):
 
 
 async def model(tools, job, reference, settings, save):
+    prompt = settings.get("prompt")
+    generation_tool = GENERATE_TEXT if prompt else GENERATE
     task_id = job.get("remote_id")
     if task_id is None:
         key = job["request_id"]
         if job["state"] == "prepared":
-            image = await upload(tools, reference)
             fields = [
-                (("image_key", "object_key", "image_object_key"), image),
                 (("model_version", "model"), settings["model"]),
                 (("idempotency_key",), key),
                 (("texture",), settings["texture"]),
             ]
             if settings["texture"] and settings.get("pbr") is not None:
                 fields.append((("pbr",), settings["pbr"]))
+            if settings["texture"] and settings.get("delight") is not None:
+                fields.append((("delight",), settings["delight"]))
             if settings.get("face_limit") is not None:
                 fields.append((("face_limit",), settings["face_limit"]))
-            args = tools.args(GENERATE, fields, (("family", "hd"),))
+            if prompt:
+                fields.append((("prompt_text",), prompt))
+            else:
+                image = await upload(tools, reference)
+                fields.append((("image_key", "object_key", "image_object_key"), image))
+            args = tools.args(generation_tool, fields, (("family", "hd"),))
             save("submitting")
             try:
-                task = envelope(await tools.call(GENERATE, args), "task", "model_task")
+                task = envelope(await tools.call(generation_tool, args), "task", "model_task")
             except ProviderUnavailable as error:
                 raise SubmissionUncertain(f"Studio generation result is unconfirmed: {error}; rerun to look it up") from None
         else:
-            task = await recover_task(tools, key, GENERATE, "generation")
+            task = await recover_task(tools, key, generation_tool, "generation")
         task_id = task.get("task_id", task.get("id"))
         if not identifier(task_id):
             raise SubmissionUncertain("Studio generation did not return a task ID")
@@ -311,7 +329,8 @@ async def export(tools, job, model_id, save):
 async def run(auth, job, reference, output, settings, save):
     async with connect(auth) as session:
         tools = await StudioTools.discover(session)
-        missing = TOOLS - tools.schemas.keys()
+        required = MODEL_TOOLS | {GENERATE_TEXT} if settings.get("prompt") else TOOLS
+        missing = required - tools.schemas.keys()
         if missing:
             raise ProviderUnavailable("Tripo Studio is missing required tools: " + ", ".join(sorted(missing)))
         model_id = await model(tools, job, reference, settings, save)

@@ -50,7 +50,7 @@ uv run --project pipetool python pipetool/pipeline.py build ASSET_ID
 uv run --project pipetool python pipetool/pipeline.py review ASSET_ID
 ```
 
-The browser uses a local callback on port 8717. The checkout stores the Studio authorization in the ignored `pipetool/.cache/auth/tripo-studio/` directory. Studio and REST both accept a PNG or JPEG on `main` and produce a GLB on `main`. Choose the processor in the recipe. That choice determines the billing account. Studio upload, generation, and GLB export use the same candidate review and offline reuse workflow as the REST adapter. [Tripo Studio MCP guide](https://www.tripo3d.ai/product-doc/studio/mcp/mcp-guide)
+The browser uses a local callback on port 8717. The checkout stores the Studio authorization in the ignored `pipetool/.cache/auth/tripo-studio/` directory. Studio and REST both accept a PNG or JPEG on `main` and produce a GLB on `main`. Studio can also generate a GLB from `settings.prompt` with no input ports. Choose the processor in the recipe. That choice determines the billing account. Studio upload, generation, and GLB export use the same candidate review and offline reuse workflow as the REST adapter. [Tripo Studio MCP guide](https://www.tripo3d.ai/product-doc/studio/mcp/mcp-guide)
 
 Use `studio login --print-url` to print the sign-in link in the terminal when browser authorization is needed. Open it in your preferred browser on the same machine and leave the command running until sign-in completes.
 
@@ -60,12 +60,14 @@ Select the operation with `uses` in the recipe. All Studio processors share the 
 
 | `uses` | Input ports | `main` output | Settings |
 | --- | --- | --- | --- |
-| `tripo.studio.smart_mesh` | `main` PNG or JPEG | `.glb` | `face_limit` defaults to 5000. `quad` and `texture` default to `false`. |
+| `tripo.studio.smart_mesh` | `main` PNG or JPEG, or no ports with `settings.prompt` | `.glb` | `face_limit` defaults to 5000. `quad` and `texture` default to `false`. Use `model: Nexus-v2.0-20260801` for P2.0. |
 | `tripo.studio.low_poly` | `main` GLB | `.glb` | `face_limit` defaults to 10000. `quad` and `do_bake` default to `false`. |
 | `tripo.studio.rig` | `main` GLB | Skinned `.glb` | `topology` defaults to `biped` and `spec` to `mixamo`. |
 | `tripo.studio.text_to_motion` | None | `.motion` | `segments` requires one to five entries, each with a `prompt` and `duration_seconds` from 1 through 10. |
 | `tripo.studio.retarget` | Rigged GLB on `main` and approved Studio motion on `motion` | Skinned `.glb` with embedded animation | To use a Studio preset, put its exact `preset:` ID in `settings.preset` and supply only `main`. |
 | `tripo.studio.uv_unwrap` | `main` GLB | `.glb` with UVs | No settings. |
+| `tripo.studio.segment` | `main` GLB | Segmented `.glb` | `segmentation_granularity` is `simple`, `balanced` (default), or `detailed`. Studio MCP accepts a granularity setting for segmentation. |
+| `tripo.studio.texture` | `main` GLB | Textured `.glb` | `prompt` supplies text guidance. `texture_quality` defaults to `standard` (2K), and `delight` defaults to `false`. |
 
 For example, connect a rig and a generated clip in the recipe's `steps` mapping.
 
@@ -89,7 +91,9 @@ For example, connect a rig and a generated clip in the recipe's `steps` mapping.
 
 The `.motion` file holds Studio's original clip bytes. The retarget processor uses the motion ID saved with the approved candidate. Where an approved Studio model supplies the same bytes as the input, the next Studio processor uses its recorded model ID. Authored or edited GLBs are imported into Studio first. Generated outputs default to manual approval, so approve upstream candidates before building dependent steps.
 
-The `imagegen` and `astra` processors run `codex exec`. Install Codex CLI and authenticate the account to use. Set `CODEX_HOME` in `.pipetool.config` to select an existing authenticated configuration. An empty value uses Codex's default home. `CODEX_EXECUTABLE` accepts a path or a command name on `PATH`. An empty value uses `codex`. Reference generation requires the image generation capability on that account. Astra takes a GLB or Blender file and edit instructions, and can write GLB or an uncompressed Blender file. Blender must be available to Codex for edits that use it.
+The `imagegen` and `astra` processors run `codex exec`. Install Codex CLI and authenticate the account to use. Set `CODEX_HOME` in `.pipetool.config` to select an existing authenticated configuration. An empty value uses Codex's default home. `CODEX_EXECUTABLE` accepts a path or a command name on `PATH`. An empty value uses `codex`. Reference generation requires the image generation capability on that account.
+
+To generate a mesh from a prompt, declare a `.py` Astra output and put the brief in `settings.prompt` or `settings.instructions`. Add a `reference` image input for visual guidance. Review the script before approval and link it to `blender.run_script` to build the mesh offline. Direct GLB or Blender output uses a GLB or Blender file on Astra's `main` input. See the [script and mesh recipe](../../README.md#generate-a-blender-script-with-astra).
 
 ```powershell
 uv run python pipeline.py jobs

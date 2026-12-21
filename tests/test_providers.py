@@ -1,4 +1,5 @@
 import asyncio
+from base64 import b64encode
 from contextlib import asynccontextmanager
 import io
 import json
@@ -21,7 +22,9 @@ from core.config import Key
 from core.jobs import Jobs
 from core.paths import WorkspacePaths
 from core.store import Store
-from generators import codex, studio_mcp, studio_operations, studio_transport, tripo
+from generators import codex, openrouter, studio_mcp, studio_operations, studio_transport, tripo
+from processors import formats
+from processors.blender import blender
 
 
 def png():
@@ -49,7 +52,7 @@ def define(root, processor, *, infile=None, output="output.glb", settings="", ch
     binding = ""
     if infile is not None:
         (asset / "source").write_bytes(infile)
-        binding = "    inputs: {main: {file: source}}\n"
+        binding = "    inputs: {main: {file: assets/one/source}}\n"
     recipes = root / "pipeline/recipes"
     recipes.mkdir()
     (recipes / "sample.yaml").write_text(
@@ -235,8 +238,86 @@ def test_downloaded_job_can_finish_recording_offline(tmp_path, cli, tripo_api, m
     assert tripo_api.routes == routes
 
 
+@pytest.mark.parametrize("asset_override", [False, True])
+def test_openrouter_imagegen_records_candidate_and_reuses_it_offline(tmp_path, cli, monkeypatch, asset_override):
+    settings = "{model: google/gemini-2.5-flash-image, prompt: Conduit, style: night}"
+    asset = define(
+        tmp_path, "imagegen" if asset_override else "openrouter.imagegen",
+        infile=png(), output="output.png", check="image",
+        settings="" if asset_override else f"    settings: {settings}\n",
+    )
+    if asset_override:
+        with (asset / "asset.yaml").open("a", encoding="utf-8") as file:
+            file.write(f"model:\n  generator: openrouter.imagegen\n  settings: {settings}\n")
+    styles = tmp_path / "pipeline/art/styles"
+    styles.mkdir(parents=True)
+    (styles / "night.yaml").write_text("version: 1\nbrief: Night lighting\n", encoding="utf-8")
+    (tmp_path / ".pipetool.config").write_text("API_SECRETS_FILE=providers.fixture\n", encoding="utf-8")
+    secrets = tmp_path / "providers.fixture"
+    calls = []
+
+    def generate(url, *, json, headers, timeout, follow_redirects):
+        calls.append(url)
+        assert url == "https://openrouter.ai/api/v1/images"
+        assert headers == {"Authorization": "Bearer example-key"}
+        assert follow_redirects is False
+        image = b64encode(png()).decode()
+        assert json == {
+            "model": "google/gemini-2.5-flash-image", "prompt": "Conduit\n\nStyle guidance:\nNight lighting",
+            "output_format": "png", "response_format": "b64_json",
+            "input_references": [{
+                "type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}"},
+            }],
+        }
+        return httpx.Response(200, json={
+            "data": [{"b64_json": image}],
+            "usage": {"cost": 0.02, "total_tokens": 42, "details": "private-data"},
+        })
+
+    monkeypatch.setattr(openrouter.httpx, "post", generate)
+    monkeypatch.setattr(codex.subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected Codex call"))
+    cli("build", "--offline", expected=3)
+    secrets.write_text("OPENROUTER_API_KEY=\n", encoding="utf-8")
+    cli("build", expected=3)
+    assert cli("jobs")["jobs"][0]["state"] == "prepared"
+    assert not calls
+    secrets.write_text("OPENROUTER_API_KEY=example-key\n", encoding="utf-8")
+    assert "example-key" not in repr(cli("build", expected=3))
+    job = cli("jobs")["jobs"][0]
+    record = cli("review")["candidates"][0]
+    assert job["provider"] == record["provider"] == "openrouter"
+    assert job["state"] == "recorded"
+    assert record["usage"] == {"cost": 0.02, "total_tokens": 42}
+    cli("approve", "one", "--step", "model", "--candidate", record["candidate"])
+    secrets.unlink()
+    cli("build", "--offline")
+    cli("validate")
+    assert len(calls) == 1
+
+
+def test_openrouter_ambiguous_submission_is_not_retried(tmp_path, cli, monkeypatch):
+    define(
+        tmp_path, "openrouter.imagegen", output="output.png", check="image",
+        settings="    settings: {model: google/gemini-2.5-flash-image, prompt: Conduit}\n",
+    )
+    (tmp_path / ".pipetool.config").write_text("API_SECRETS_FILE=.secrets\n", encoding="utf-8")
+    (tmp_path / ".secrets").write_text("OPENROUTER_API_KEY=example-key\n", encoding="utf-8")
+    calls = []
+
+    def unavailable(*args, **kwargs):
+        assert "input_references" not in kwargs["json"]
+        calls.append(args)
+        raise httpx.ReadTimeout("private-data")
+
+    monkeypatch.setattr(openrouter.httpx, "post", unavailable)
+    assert "private-data" not in repr(cli("build", expected=3))
+    assert cli("jobs")["jobs"][0]["state"] == "uncertain"
+    cli("build", expected=3)
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize("processor, suffix, raw, interrupted", [
-    ("imagegen", "png", None, False), ("astra", "glb", glb(), False),
+    ("imagegen", "png", png(), False), ("astra", "glb", glb(), False),
     ("astra", "glb", glb(), True),
 ])
 def test_codex_adapter_uses_explicit_home_and_tracks_session(
@@ -271,6 +352,11 @@ def test_codex_adapter_uses_explicit_home_and_tracks_session(
         source = directory / "inputs/main.glb"
         if processor == "astra":
             assert source.is_file()
+            assert args[args.index("--model") + 1] == "gpt-6.3-astra"
+        else:
+            assert args[args.index("--model") + 1] == "gpt-6.2-sol"
+            assert args[-4:-1] == ["--image", str(directory / "inputs/main.png"), "--"]
+            assert "Example concept" in args[-1]
         code = (
             "from pathlib import Path; import json;"
             "print(json.dumps({'type':'thread.started','thread_id':'session-1'}),flush=True);"
@@ -304,6 +390,109 @@ def test_codex_adapter_uses_explicit_home_and_tracks_session(
     cli("build", "--offline")
     assert len(calls) == 1
 
+
+@pytest.mark.parametrize("with_model, with_reference, recover", [
+    (False, False, False), (False, True, True), (True, True, False),
+])
+def test_astra_script_rebuilds_mesh_offline(tmp_path, cli, monkeypatch, with_model, with_reference, recover):
+    if not blender.executable:
+        pytest.skip("Blender is unavailable")
+    asset = define(tmp_path, "astra", output="mesh.py", check="file_nonempty")
+    source_ports = ""
+    model_port = ""
+    if with_model:
+        (asset / "source.glb").write_bytes(glb())
+        source_ports += "      main: {file: assets/one/source.glb}\n"
+        model_port = "      model: {file: assets/one/source.glb}\n"
+    if with_reference:
+        (asset / "reference.png").write_bytes(png())
+        source_ports += "      reference: {file: assets/one/reference.png}\n"
+    bindings = f"    inputs:\n{source_ports}" if source_ports else ""
+    recipe = tmp_path / "pipeline/recipes/sample.yaml"
+    recipe.write_text(
+        "version: 1\ntype: sample\ntargets: [model]\nsteps:\n"
+        "  script:\n    uses: astra\n    settings: {prompt: Export a cube}\n"
+        f"    outputs: {{main: scripts/mesh.py}}\n{bindings}"
+        "  model:\n    uses: blender.run_script\n    inputs:\n"
+        "      script: {step: script, output: main}\n"
+        f"{model_port}    outputs: {{main: mesh.glb}}\n    checks: [glb_readable]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".pipetool.config").write_text(f'CODEX_EXECUTABLE="{sys.executable}"\n', encoding="utf-8")
+    script = (
+        "from pathlib import Path\nimport sys\nimport bpy\n"
+        "output, *args = sys.argv[sys.argv.index('--') + 1:]\n"
+        f"assert bool(args) is {with_model!r}\n"
+        "if args:\n"
+        "    assert args[0] == '--model' and Path(args[1]).suffix == '.glb'\n"
+        "    assert Path(args[1]).read_bytes().startswith(b'glTF')\n"
+        "bpy.ops.export_scene.gltf(filepath=output, export_format='GLB', use_selection=True)\n"
+    )
+    spawn = subprocess.Popen
+    calls = []
+
+    def fake(args, **kwargs):
+        if "--output-last-message" not in args:
+            return spawn(args, **kwargs)
+        calls.append(args)
+        directory = kwargs["cwd"]
+        response = Path(args[args.index("--output-last-message") + 1])
+        assert ("--image" in args) is with_reference
+        if with_reference:
+            attached = Path(args[args.index("--image") + 1])
+            assert attached.read_bytes() == png()
+        assert (directory / "inputs/main.glb").exists() is with_model
+        assert "Export a cube" in args[-1]
+        assert "scripts/mesh.py" in args[-1]
+        relative = "outputs/scripts/mesh.py"
+        code = (
+            "from pathlib import Path\nimport json\n"
+            "print(json.dumps({'type': 'thread.started', 'thread_id': 'session-1'}))\n"
+        )
+        if recover:
+            code += "raise SystemExit(1)\n"
+        else:
+            code += (
+                f"Path({relative!r}).write_text({script!r}, encoding='utf-8')\n"
+                f"Path({str(response)!r}).write_text(json.dumps({{'output': {relative!r}}}))\n"
+                "print(json.dumps({'type': 'turn.completed'}))\n"
+            )
+        return spawn([sys.executable, "-c", code], **kwargs)
+
+    monkeypatch.setattr(codex.subprocess, "Popen", fake)
+    cli("build", "--offline", expected=3)
+    assert not calls
+    cli("build", expected=3)
+    if recover:
+        job = cli("jobs")["jobs"][0]
+        recovered = tmp_path / "recovered.py"
+        recovered.write_text("invalid python !", encoding="utf-8")
+        command = ("reconcile", "one", "--step", "script", "--job", job["request_id"],
+                   "--output", str(recovered))
+        cli(*command, expected=4)
+        recovered.write_text(script, encoding="utf-8")
+        cli(*command)
+        cli("build", "--offline", expected=3)
+
+    model = asset / "model/generated/mesh.glb"
+    assert not model.exists()
+    candidate = cli("review")["candidates"][0]
+    cli("approve", "one", "--step", "script", "--candidate", candidate["candidate"])
+    cli("build", "--offline")
+    assert (asset / "script/generated/scripts/mesh.py").read_text(encoding="utf-8") == script
+    assert formats.glb(model)
+    cli("validate")
+    if not with_model and not with_reference:
+        original = model.read_bytes()
+        recipe.write_text(
+            recipe.read_text(encoding="utf-8").replace("main: mesh.glb", "main: replay.glb"),
+            encoding="utf-8",
+        )
+        cli("build", "--offline")
+        assert model.with_name("replay.glb").read_bytes() == original
+    assert len(calls) == 1
+
+
 class FakeStudio:
     def __init__(self):
         self.calls = []
@@ -317,6 +506,7 @@ class FakeStudio:
         schemas = {
             studio_mcp.UPLOAD: ("content_type", "size_bytes"),
             studio_mcp.GENERATE: ("model_version", "idempotency_key", "family", "texture"),
+            studio_mcp.GENERATE_TEXT: ("model_version", "idempotency_key", "family", "texture", "prompt_text"),
             studio_mcp.TASK: ("task_id",),
             studio_mcp.LOOKUP: ("creation_tool", "idempotency_key"),
             studio_mcp.EXPORT: ("source_model_id", "format", "idempotency_key"),
@@ -345,8 +535,12 @@ class FakeStudio:
                 "object_key": "temporary-object-key",
                 "required_headers": {"Content-Type": "image/png"},
             }}
-        elif name == studio_mcp.GENERATE:
-            assert args["image_key"] == "temporary-object-key"
+        elif name in {studio_mcp.GENERATE, studio_mcp.GENERATE_TEXT}:
+            if name == studio_mcp.GENERATE:
+                assert args["image_key"] == "temporary-object-key"
+            else:
+                assert args["prompt_text"] == "An original sports coupe"
+                assert "image_key" not in args
             assert args["family"] == "hd"
             assert args["model_version"] == "v3.1-20260211"
             assert args["texture"] is False
@@ -454,6 +648,18 @@ def test_studio_recovers_both_writes_without_resubmitting(tmp_path, cli, studio,
     cli("build", expected=3)
     assert [name for name, _ in studio.calls].count(operation) == 1
     assert [name for name, _ in studio.calls].count(studio_mcp.GENERATE) == 1
+
+
+def test_studio_recovers_text_to_model_without_uploading(tmp_path, cli, studio):
+    define(tmp_path, "tripo.studio", settings="    settings: {prompt: An original sports coupe}\n")
+    studio.interrupt.add(studio_mcp.GENERATE_TEXT)
+    cli("build", expected=3)
+    cli("build", expected=3)  # The recovered result needs manual approval.
+    calls = [name for name, _ in studio.calls]
+    assert calls.count(studio_mcp.GENERATE_TEXT) == 1
+    assert studio_mcp.LOOKUP in calls
+    assert studio_mcp.UPLOAD not in calls
+    assert studio.transfers == [("GET", "downloads.example.net")]
     assert cli("jobs")["jobs"][0]["state"] == "recorded"
 
 
@@ -633,6 +839,10 @@ class FakeStudioOperations(FakeStudio):
             studio_operations.CREATION_TOOLS[studio_operations.RETARGET]:
                 ("idempotency_key", "source_model_id", "motion_id", "motion_source"),
             studio_operations.CREATION_TOOLS[studio_operations.UV]: ("idempotency_key", "source_model_id"),
+            studio_operations.CREATION_TOOLS[studio_operations.SEGMENT]:
+                ("idempotency_key", "source_model_id", "segmentation_granularity"),
+            studio_operations.CREATION_TOOLS[studio_operations.TEXTURE]:
+                ("idempotency_key", "source_model_id", "prompt_text", "texture_quality", "delight"),
         }
         page.tools.extend(
             SimpleNamespace(name=name, inputSchema={
@@ -641,7 +851,7 @@ class FakeStudioOperations(FakeStudio):
             for name, required in extra.items()
         )
         for tool in page.tools:
-            if tool.name == studio_mcp.GENERATE:
+            if tool.name in {studio_mcp.GENERATE, studio_mcp.GENERATE_TEXT}:
                 tool.inputSchema["properties"].update({"quad": {}, "face_limit": {}})
             if tool.name == studio_mcp.EXPORT:
                 tool.inputSchema["properties"]["animations"] = {}
@@ -737,7 +947,7 @@ steps:
   model:
     uses: tripo.studio.smart_mesh
     approval: automatic
-    inputs: {main: {file: source}}
+    inputs: {main: {file: assets/one/source}}
     outputs: {main: model.glb}
   retopo:
     uses: tripo.studio.low_poly
@@ -752,7 +962,7 @@ steps:
   import_uv:
     uses: tripo.studio.uv_unwrap
     approval: automatic
-    inputs: {main: {file: external.glb}}
+    inputs: {main: {file: assets/one/external.glb}}
     outputs: {main: imported_uv.glb}
   rig:
     uses: tripo.studio.rig
@@ -793,5 +1003,61 @@ steps:
     release = Path(report["publications"][0]["path"])
     assert (release / "animate/animated.glb").read_bytes().startswith(b"glTF")
     assert (asset / "walk/generated/walk.motion").read_bytes() == b"native motion data"
+    cli("build", "--offline")
+    assert fake.calls == calls
+
+
+def test_studio_text_smart_mesh_segments_unwraps_and_textures(tmp_path, cli, studio_operations_api):
+    define(tmp_path, "tripo.studio.smart_mesh")
+    (tmp_path / "pipeline/recipes/sample.yaml").write_text("""
+version: 1
+type: sample
+targets: [model]
+steps:
+  mesh:
+    uses: tripo.studio.smart_mesh
+    approval: automatic
+    settings: {model: Nexus-v2.0-20260801, prompt: A sports coupe, quad: true}
+    outputs: {main: mesh.glb}
+  segment:
+    uses: tripo.studio.segment
+    approval: automatic
+    inputs: {main: {step: mesh, output: main}}
+    settings: {segmentation_granularity: detailed}
+    outputs: {main: segment.glb}
+  unwrap:
+    uses: tripo.studio.uv_unwrap
+    approval: automatic
+    inputs: {main: {step: segment, output: main}}
+    outputs: {main: unwrap.glb}
+  model:
+    uses: tripo.studio.texture
+    approval: automatic
+    inputs: {main: {step: unwrap, output: main}}
+    settings: {prompt: Cobalt blue paint, delight: true}
+    outputs: {main: model.glb}
+""", encoding="utf-8")
+    fake = studio_operations_api
+    fake.interrupt.add(studio_operations.CREATION_TOOLS[studio_operations.SEGMENT])
+    cli("build", expected=3)
+    report = cli("build")
+    assert report["publications"]
+    jobs = {item["step"]: item for item in cli("jobs")["jobs"]}
+    text_calls = [args for name, args in fake.calls if name == studio_mcp.GENERATE_TEXT]
+    assert len(text_calls) == 1
+    assert text_calls[0]["prompt_text"] == "A sports coupe"
+    assert text_calls[0]["family"] == "smart_mesh"
+    assert text_calls[0]["quad"] is True
+    for step, upstream, operation, settings in (
+        ("segment", "mesh", studio_operations.SEGMENT, {"segmentation_granularity": "detailed"}),
+        ("unwrap", "segment", studio_operations.UV, {}),
+        ("model", "unwrap", studio_operations.TEXTURE,
+         {"prompt_text": "Cobalt blue paint", "texture_quality": "standard", "delight": True}),
+    ):
+        calls = [args for name, args in fake.calls if name == studio_operations.CREATION_TOOLS[operation]]
+        assert calls == [{"source_model_id": jobs[upstream]["studio_model_id"],
+                          "idempotency_key": jobs[step]["request_id"], **settings}]
+    assert not any(method == "PUT" for method, _ in fake.transfers)
+    calls = fake.calls.copy()
     cli("build", "--offline")
     assert fake.calls == calls

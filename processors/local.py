@@ -48,7 +48,7 @@ def generate_variant(inputs: dict[str, Path], settings: dict, outputs: dict[str,
 
 @dataclass(frozen=True)
 class Processor:
-    revision: str = "1"
+    revision: str | Callable[[], str] = "1"
     settings: type[BaseModel] | None = None
     inputs: frozenset[str] = frozenset()
     run: Callable | None = None

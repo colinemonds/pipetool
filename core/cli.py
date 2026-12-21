@@ -329,6 +329,15 @@ def run_graph(request: Request, graph: Graph, report: dict, providers: ProviderC
     report["actions"] = [
         runner.actions[key].report(graph.nodes[key]) for key in graph.order if key in scope
     ]
+    if command == "plan" and request.json:
+        for entry in report["actions"]:
+            key = Key(entry["asset"], entry["step"])
+            action = runner.actions[key]
+            if action.action in {"current", "source", "alias"}:
+                entry["output_files"] = {
+                    port: file.output(graph.nodes[key].outputs[port]).model_dump() | {"path": str(file.path)}
+                    for port, file in action.outputs.items()
+                }
     if not request.offline and any(
         entry.get("provider") and (
             entry["action"] in {"build", "conditional", "built"}

@@ -14,7 +14,7 @@ from core.config import ConfigError, Node, confined
 from core.jobs import EXTERNAL
 from core.overrides import conflict_report, files_for_result, output_hashes
 from core.state import lock_path, pending_candidates, read_lock, review_decision
-from core.store import ArtifactError, BlockedError, Result, verified_copy, write_json
+from core.store import ArtifactError, BlockedError, File, Result, verified_copy, write_json
 
 
 def open_in_default_app(path: Path) -> None:
@@ -28,7 +28,18 @@ def open_in_default_app(path: Path) -> None:
                 stderr=subprocess.DEVNULL, start_new_session=True,
             )
     except OSError as error:
-        raise OSError(f"Could not open review copy {path}: {error}") from error
+        raise OSError(f"Could not open {path}: {error}") from error
+
+
+def review_copy(cache_root: Path, outputs: dict[str, tuple[str, File]], port: str) -> Path:
+    if port not in outputs:
+        raise ConfigError(f"unknown output port {port!r}; available: {', '.join(sorted(outputs))}")
+    root = confined(cache_root, "review")
+    root.mkdir(parents=True, exist_ok=True)
+    directory = Path(mkdtemp(dir=root))
+    for filename, file in outputs.values():
+        verified_copy(file.path, confined(directory, filename), (file.digest, file.size))
+    return confined(directory, outputs[port][0])
 
 
 class Review:
@@ -159,14 +170,11 @@ class Review:
             "comparison_issue": comparison_issue,
         }
         if open_port is not None:
-            if open_port not in candidate:
-                raise ConfigError(f"unknown output port {open_port!r}; available: {', '.join(sorted(candidate))}")
-            root = confined(self.store.paths.cache_root, "review")
-            root.mkdir(parents=True, exist_ok=True)
-            directory = Path(mkdtemp(prefix=f"{result.result_id[:8]}-", dir=root))
-            for port, output in result.outputs.items():
-                verified_copy(candidate[port].path, confined(directory, output.filename), output.integrity)
-            path = confined(directory, result.outputs[open_port].filename)
+            path = review_copy(
+                self.store.paths.cache_root,
+                {port: (output.filename, candidate[port]) for port, output in result.outputs.items()},
+                open_port,
+            )
             open_in_default_app(path)
             report["opened"] = {"port": open_port, "path": str(path)}
         return report

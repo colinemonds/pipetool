@@ -53,13 +53,57 @@ uv run --project pipetool python pipetool/pipeline.py validate hello
 
 The build writes `hello.txt` under `pipeline/assets/hello/message/generated/` and publishes the passing release under `pipeline/build/hello/`.
 
+## Generate a Blender script with Astra
+
+Declare a `.py` output to have Astra produce Blender code as a reviewable pipeline artifact. Link that output to `blender.run_script` to build the mesh offline with Blender on `PATH` or the `BLENDER_EXECUTABLE` environment variable.
+
+```yaml
+  mesh_script:
+    uses: astra
+    settings:
+      prompt: Create a low-poly galvanized conduit bracket with two mounting holes.
+    outputs: {main: bracket.py}
+  mesh:
+    uses: blender.run_script
+    inputs:
+      script: {step: mesh_script, output: main}
+    outputs: {main: bracket.glb}
+    checks: [glb_readable]
+```
+
+In the recipe, include `mesh` in `targets`. For visual guidance, add a `reference` input to `mesh_script` and bind it to a PNG, JPEG or WebP. To edit an existing mesh through a script, bind its GLB or Blender file to Astra's `main` input and to `blender.run_script`'s `model` input. Astra also accepts `settings.instructions` in place of `settings.prompt`. Recipes can still request direct GLB or Blender output when Astra has a `main` model.
+
+Review the generated Python before approving the candidate. Blender runs it as local code. After approval, run `build ASSET --offline` to produce the mesh. The script can also be the output of a separate asset, linked through an `asset` binding.
+
+The script receives the absolute output path as the first argument after `--` in `sys.argv`. With a `model` input it also receives `--model <path>`. Start from the appropriate scene and write a self-contained `.glb` or uncompressed `.blend` at the supplied path. Use declared inputs and fixed random seeds for reproducible builds. The processor fingerprints script and model bytes and the Blender version.
+
+## Generate a mesh LOD with Blender
+
+Use `blender.lod` to reduce a self-contained GLB or Blender scene to a triangle budget. Install Blender with glTF support on PATH or set the `BLENDER_EXECUTABLE` environment variable. This processor runs offline and works with the stock CLI and dashboard.
+
+```yaml
+  lod:
+    uses: blender.lod
+    inputs:
+      main: {step: model, output: main}
+    settings:
+      target_triangles: 200000
+    outputs:
+      main: lod.glb
+    checks: [glb_readable]
+```
+
+The budget defaults to 200,000 triangles and applies to the meshes in the active scene before any other Blender modifiers. Blender keeps object transforms, pivots, materials, and UVs on retained faces. Choose `.glb` or `.blend` for the output. An input already within budget passes through byte for byte when its format matches the output. Reducing meshes with morph targets or an unattainable budget fails the step. Compressed GLBs require the corresponding Blender importer support.
+
 ## Review and publish assets
 
 ```sh
 uv run --project pipetool python pipetool/review_gui.py
 ```
 
-The dashboard shows build and provider job status, previews images, and lets you approve or reject candidates. On the command line, use `review` to list pending candidates, `review ASSET --step STEP --candidate CANDIDATE --open` to open an output, and `approve` or `reject` with the same asset, step, and candidate. Run `build` after approval to rebuild dependent steps and publish passing releases.
+The dashboard shows build and provider job status, previews images, and lets you approve or reject candidates. In the Pipeline view, click **Open** on a stage row to open its current output in the system’s default application. A row can also open an output from the latest published build when a current stage output is unavailable. Use the row’s picker when a stage has multiple outputs.
+
+On the command line, use `review` to list pending candidates, `review ASSET --step STEP --candidate CANDIDATE --open` to open an output, and `approve` or `reject` with the same asset, step, and candidate. Run `build` after approval to rebuild dependent steps and publish passing releases.
 
 Use `status`, `explain ASSET`, and `dependents ASSET` to inspect work. Use `edit ASSET --step STEP` to start a tracked manual edit, `conflicts` to find edits whose bases changed, and `restore ASSET --offline` to recover a published release from versioned artifacts. Add `--json` for structured output or run `pipeline.py --help` for the full command list.
 
@@ -136,10 +180,27 @@ Use `checks: [morph_compatible]` on a body or face candidate step whose `main` i
 For online generation, copy the [configuration template](.pipetool.config.example) to `.pipetool.config` in the directory where you run the tool, or select a file with `--config PATH`. Use `KEY=VALUE` entries. Relative paths resolve from the config file's directory.
 
 - Codex-backed image generation and Astra use an authenticated Codex CLI. Set `CODEX_HOME` to select an authenticated configuration and `CODEX_EXECUTABLE` to select a binary.
+- The `openrouter.imagegen` processor uses OpenRouter credits. Set `OPENROUTER_API_KEY` in the [credentials file](.secrets.example) selected by `API_SECRETS_FILE`.
 - The `tripo` REST processor uses the developer API balance. Copy the [credentials template](.secrets.example) to `.secrets` next to your configuration file and fill in `TRIPO_API_KEY`. Set `API_SECRETS_FILE` if you use a different path.
 - The `tripo.studio` processor uses Studio credits. Run `uv run --project pipetool python pipetool/pipeline.py studio login` to authorize it.
 
 Keep local credentials and configuration out of Git. Version your project recipes, asset definitions, lockfiles, build records, and artifacts needed to reproduce releases. Generated previews, materialized releases, and the tool's local cache can be ignored.
+
+To use OpenRouter for a recipe's reference step, set `uses: openrouter.imagegen` and provide an OpenRouter image model in `settings.model`.
+
+```yaml
+  reference:
+    uses: openrouter.imagegen
+    settings:
+      model: google/gemini-2.5-flash-image
+      prompt: Studio product photo of a galvanized steel conduit bracket.
+    outputs: {main: reference.png}
+    checks: [image]
+```
+
+The step also accepts style definitions and PNG, JPEG, or WebP input references. If the step has references, choose a model with image input support. OpenRouter bills each generation to the account associated with the API key. Use the usual Pipetool review workflow to select the generated PNG. [OpenRouter Images API](https://openrouter.ai/docs/guides/overview/multimodal/image-generation)
+
+To switch an individual asset whose recipe uses `imagegen`, set `generator: openrouter.imagegen` and `settings.model` in that asset's step override.
 
 ## Documentation
 

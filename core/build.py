@@ -11,7 +11,9 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from core import checks
-from core.config import PROCESSORS, ConfigError, Graph, Key, Node, OutputRef, confined, load_graph
+from core.config import (
+    IMAGE_PROCESSORS, PROCESSORS, ConfigError, Graph, Key, Node, OutputRef, confined, load_graph,
+)
 from core.jobs import EXTERNAL, Jobs, active_job
 from core.overrides import Overrides, candidate_entry, files_for_result, output_hashes
 from core.provider_config import ProviderConfig
@@ -21,8 +23,8 @@ from core.store import (
     fingerprint, hash_file, read_json, verified_copy, write_json,
 )
 from processors import local
-from generators import codex, studio_mcp, studio_operations, tripo
-from processors import blender, formats
+from generators import codex, openrouter, studio_mcp, studio_operations, tripo
+from processors import blender, blender_script, formats
 from validators import contract as validation_contract, gltf, native, report as validation_report
 
 READY = {"source", "alias", "current", "reuse", "restore", "built"}
@@ -234,7 +236,9 @@ class Runner:
             return Action("blocked", f"processor {node.processor} is unavailable", changes)
         if external:
             self.check_provider_contract(node, settings, inputs)
-            script = {"tripo": tripo, "tripo.studio": studio_mcp}.get(node.processor, codex)
+            script = {
+                "tripo": tripo, "tripo.studio": studio_mcp, openrouter.PROCESSOR: openrouter,
+            }.get(node.processor, codex)
             if node.processor in studio_operations.SCHEMAS:
                 script = studio_operations
                 studio_sources = self.studio_sources(node, inputs, settings)
@@ -260,9 +264,16 @@ class Runner:
         elif node.processor in validation_contract.NATIVE:
             dependencies = self.validation_dependencies | {"processor_script": hash_file(Path(native.__file__))[0]}
         else:
+            if node.processor == blender_script.PROCESSOR and (
+                "script" not in inputs or inputs.keys() - {"script", "model"}
+                or set(node.outputs) != {"main"}
+                or Path(node.outputs["main"]).suffix.lower() not in blender_script.MESH_SUFFIXES
+            ):
+                raise ConfigError(f"{node.key}: expected script, optional model and one GLB or Blender output")
             dependencies = {"processor_script": self.script_hash}
+        revision = processor.revision() if callable(processor.revision) else processor.revision
         descriptor = Descriptor(
-            version=1, processor=node.processor, revision=processor.revision, settings=settings,
+            version=1, processor=node.processor, revision=revision, settings=settings,
             inputs={port: item.digest for port, item in inputs.items()}, outputs=node.outputs,
             dependencies=dependencies, tools=tools,
         )
@@ -404,11 +415,17 @@ class Runner:
         suffix = Path(node.outputs["main"]).suffix.lower()
         if set(node.outputs) != {"main"}:
             raise ConfigError(f"{node.key}: provider requires a single main output")
-        if node.processor in {"tripo", "tripo.studio"} and (set(inputs) != {"main"} or suffix != ".glb"):
-            raise ConfigError(f"{node.key}: Tripo requires a main image input and GLB output")
+        if node.processor in {"tripo", "tripo.studio"}:
+            text = node.processor == "tripo.studio" and settings.get("prompt") is not None
+            expected = set() if text else {"main"}
+            if set(inputs) != expected or suffix != ".glb":
+                source = "a prompt with no input ports" if text else "a main image input"
+                raise ConfigError(f"{node.key}: Tripo requires {source} and GLB output")
         if node.processor in studio_operations.SCHEMAS:
             if node.processor == studio_operations.MOTION:
                 expected, extension = set(), ".motion"
+            elif node.processor == studio_operations.SMART_MESH and settings["prompt"] is not None:
+                expected, extension = set(), ".glb"
             elif node.processor == studio_operations.RETARGET and settings["preset"] is None:
                 expected, extension = {"main", "motion"}, ".glb"
             else:
@@ -416,12 +433,13 @@ class Runner:
             if set(inputs) != expected or suffix != extension:
                 ports = ", ".join(sorted(expected)) or "no input ports"
                 raise ConfigError(f"{node.key}: {node.processor} requires {ports} and a {extension} output")
-        if node.processor == "imagegen" and (suffix != ".png" or not settings["prompt"].strip()):
+        if node.processor in IMAGE_PROCESSORS and (suffix != ".png" or not settings["prompt"].strip()):
             raise ConfigError(f"{node.key}: image generation requires a prompt and PNG output")
-        if node.processor == "astra" and (
-            set(inputs) != {"main"} or suffix not in {".glb", ".blend"} or not settings["instructions"].strip()
-        ):
-            raise ConfigError(f"{node.key}: Astra requires a main model, instructions and GLB or Blender output")
+        if node.processor == "astra":
+            if not settings["instructions"].strip() or inputs.keys() - {"main", "reference"}:
+                raise ConfigError(f"{node.key}: Astra requires a prompt and accepts only main and reference inputs")
+            if suffix != ".py" and (suffix not in blender_script.MESH_SUFFIXES or "main" not in inputs):
+                raise ConfigError(f"{node.key}: Astra requires a .py output or a main model with GLB or Blender output")
 
     def studio_sources(self, node: Node, inputs: dict[str, File], settings: dict) -> dict[str, str]:
         sources = {}
@@ -584,7 +602,7 @@ class Runner:
         self, node: Node, prepared: Prepared, connection: sqlite3.Connection, *,
         persistent: bool = False,
     ) -> Result:
-        processor = local.PROCESSORS[node.processor]
+        processor = PROCESSORS[node.processor]
         descriptor = prepared.descriptor
         scratch = confined(self.graph.paths.cache_root, "tmp")
         scratch.mkdir(parents=True, exist_ok=True)

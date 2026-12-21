@@ -72,6 +72,12 @@ class ProviderConfig:
         )
 
     def tripo_api_key(self) -> str | None:
+        return self._api_key("TRIPO_API_KEY")
+
+    def openrouter_api_key(self) -> str | None:
+        return self._api_key("OPENROUTER_API_KEY")
+
+    def _api_key(self, name: str) -> str | None:
         if self.secrets_file is None:
             return None
-        return read_settings(self.secrets_file).get("TRIPO_API_KEY") or None
+        return read_settings(self.secrets_file).get(name) or None

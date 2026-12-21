@@ -60,11 +60,11 @@ approval:
 - Each input from another step identifies both the source step and its output. For another object, also specify its asset ID. See the [bandit example](examples/bandit.yaml). Record dependencies on shared styles and presets as well.
 - In this weapon workflow, length is in meters and LOD levels are descending target triangle counts. Reject unknown steps, unresolved inputs, cycles and invalid values before scheduling work.
 
-To use an existing image, replace the reference block with a file source relative to the object directory.
+To use an existing image, replace the reference block with a file source relative to `pipeline/`. Project references can live in `pipeline/art/`, while authored files remain in their asset directory and are addressed through `assets/<asset-id>/...`.
 
 ```yaml
 reference:
-  file: reference/sword.png
+  file: assets/weapons/iron_longsword/reference/sword.png
 ```
 
 ## Approval policy — approval in asset.yaml

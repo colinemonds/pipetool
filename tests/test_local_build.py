@@ -227,7 +227,7 @@ steps:
     inputs: {main: {step: passthrough, output: main}}
     outputs: {main: result.txt}
 """)
-    asset(workspace, "one", "source: {file: source.txt}\n")
+    asset(workspace, "one", "source: {file: assets/one/source.txt}\n")
     put(workspace, "pipeline/assets/one/source.txt", "authored bytes")
     assert actions(invoke(workspace, "build")) == {
         "source": "source", "passthrough": "alias", "result": "built",
@@ -237,6 +237,24 @@ steps:
     put(workspace, "pipeline/assets/one/source.txt", "version https://git-lfs.github.com/spec/v1\n")
     assert actions(invoke(workspace, "build", exit_code=4))["source"] == "failed"
     assert output.read_bytes() == b"authored bytes"
+
+
+def test_shared_project_file_input_and_asset_local_path(workspace, invoke):
+    put(workspace, "pipeline/art/shared.txt", "shared bytes")
+    asset(workspace, "one", """\
+result:
+  inputs: {main: {file: art/shared.txt}}
+""")
+    assert actions(invoke(workspace, "build", "one")) == {"result": "built"}
+    output = workspace / "pipeline/assets/one/result/generated/result.txt"
+    assert output.read_bytes() == b"shared bytes"
+    asset(workspace, "one", """\
+result:
+  inputs: {main: {file: assets/one/source.txt}}
+""")
+    put(workspace, "pipeline/assets/one/source.txt", "local bytes")
+    assert actions(invoke(workspace, "build", "one")) == {"result": "built"}
+    assert output.read_bytes() == b"local bytes"
 
 
 def test_interrupted_materialization_resumes(workspace, invoke, monkeypatch):
@@ -278,7 +296,7 @@ def test_presets_sources_checks_and_blocked_branches(workspace, invoke):
     asset(workspace, "one", """\
 result:
   preset: hint
-  inputs: {main: {file: source.txt}}
+  inputs: {main: {file: assets/one/source.txt}}
 """)
     asset(workspace, "two", "approval: {producer: manual}\n")
     report = invoke(workspace, "build", exit_code=3)
@@ -562,7 +580,7 @@ def test_restore_publication_without_cache_and_with_unbuildable_definition(works
 def test_changed_check_blocks_publication_without_regenerating(workspace, invoke):
     recipe = REVIEW_RECIPE.replace("fixture.generate", "fixture.write").replace(
         "    checks: [file_nonempty]\n", "", 1,
-    ).replace("{main: {step: producer, output: main}}", "{main: {file: authored.txt}}")
+    ).replace("{main: {step: producer, output: main}}", "{main: {file: assets/one/authored.txt}}")
     recipe = recipe.replace("    outputs: {main: result.txt}\n", "    requires: [producer]\n    outputs: {main: result.txt}\n")
     path = put(workspace, "pipeline/recipes/fixture.yaml", recipe)
     put(workspace, "pipeline/assets/one/authored.txt", "valid release")
