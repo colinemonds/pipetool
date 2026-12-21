@@ -1,5 +1,6 @@
 """Validate local Blender recipes and run them in a staged subprocess."""
 
+from functools import cached_property
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ from validators.contract import BLENDER as VALIDATION_OPERATIONS
 
 
 EXPORT_SCRIPT = Path(__file__).with_name("blender_export.py")
+LOD_SCRIPT = Path(__file__).with_name("blender_lod.py")
 PROCESS_SCRIPT = Path(__file__).with_name("blender_process.py")
 VALIDATION_SCRIPT = Path(__file__).parent.parent / "validators" / "blender_checks.py"
 BLEND_INPUT_PORTS = frozenset({"body", "face", "materials"})
@@ -36,6 +38,60 @@ class CleanupSettings(Settings):
 
 
 class LodSettings(Settings):
+    target_triangles: int = Field(default=200_000, gt=0)
+
+
+class Blender:
+    @cached_property
+    def search_path(self):
+        path = os.environ.get("PATH", os.defpath)
+        if sys.prefix == sys.base_prefix:
+            return path
+        # A system Blender can otherwise pick up the uv environment's Python.
+        venv_bin = Path(sys.executable).parent.resolve()
+        return os.pathsep.join(entry for entry in path.split(os.pathsep)
+                               if Path(entry).resolve() != venv_bin)
+
+    @cached_property
+    def executable(self):
+        return shutil.which(os.environ.get("BLENDER_EXECUTABLE") or "blender", path=self.search_path)
+
+    @cached_property
+    def version(self):
+        if not self.executable:
+            raise ValueError("Blender is unavailable. Install it on PATH or set BLENDER_EXECUTABLE.")
+        try:
+            result = subprocess.run([self.executable, "-v"], capture_output=True, check=True, timeout=15)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ValueError(f"Could not inspect Blender: {error}") from None
+        if not result.stdout.strip():
+            raise ValueError("Blender did not report its version")
+        return result.stdout.splitlines()[0]
+
+    def run(self, script, output, *args, cwd=None):
+        if not self.executable:
+            raise ValueError("Blender is unavailable. Install it on PATH or set BLENDER_EXECUTABLE.")
+        env = {key: os.environ[key] for key in (
+            "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR",
+        ) if key in os.environ}
+        env.update(PATH=self.search_path, ALSOFT_DRIVERS="null", XDG_CONFIG_HOME=str(output.parent),
+                   XDG_CACHE_HOME=str(output.parent))
+        try:
+            result = subprocess.run(
+                [self.executable, "-b", "-noaudio", "--factory-startup", "--disable-autoexec", "--threads", "1",
+                 "--python-exit-code", "1", "--python", str(script), "--", *map(str, args)],
+                cwd=cwd, env=env, capture_output=True, text=True, timeout=300,
+            )
+        except subprocess.TimeoutExpired:
+            raise ValueError("Blender timed out") from None
+        if result.returncode:
+            raise ValueError(result.stdout[-2000:] + result.stderr[-1000:])
+
+
+blender = Blender()
+
+
+class LodLevelsSettings(Settings):
     levels: list[int] = Field(default_factory=lambda: [15000, 7500, 2500], min_length=1)
 
     @model_validator(mode="after")
@@ -70,7 +126,7 @@ class PreviewSettings(Settings):
 OPERATIONS = {
     "blender.export": (ExportSettings, {"main"}, {"lod", "collision", "materials"}, {".glb"}),
     "blender.cleanup": (CleanupSettings, {"main"}, set(), {".blend", ".glb"}),
-    "blender.lod": (LodSettings, {"main"}, set(), {".blend"}),
+    "blender.lod": (LodLevelsSettings, {"main"}, set(), {".blend", ".glb"}),
     "blender.collision": (CollisionSettings, {"main"}, set(), {".glb"}),
     "blender.materials": (MaterialSettings, {"main"}, set(), {".blend"}),
     "blender.character": (CharacterSettings, {"main", "body", "face"}, {"armor"}, {".blend"}),
@@ -140,6 +196,9 @@ def run(processor: str, inputs: dict[str, Path], settings: dict, outputs: dict[s
         (VALIDATION_SCRIPT if validation else PROCESS_SCRIPT,
          [processor, json.dumps(sources), json.dumps(settings), str(exported)])
     )
+    if processor == "blender.lod" and "target_triangles" in settings:
+        script = LOD_SCRIPT
+        arguments = [sources["main"], str(exported), str(settings["target_triangles"])]
     executable = shutil.which(executable) or executable
     try:
         result = subprocess.run(

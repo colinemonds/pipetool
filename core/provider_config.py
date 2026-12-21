@@ -1,6 +1,7 @@
 """Local tool settings and on-demand credential lookup."""
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import re
 
@@ -68,7 +69,7 @@ class ProviderConfig:
             codex_home=local_path(home) if home else None,
             codex_executable=executable("CODEX_EXECUTABLE", "codex"),
             secrets_file=local_path(secrets) if secrets else None,
-            blender_executable=executable("BLENDER_EXECUTABLE", "blender"),
+            blender_executable=executable("BLENDER_EXECUTABLE", os.environ.get("BLENDER_EXECUTABLE") or "blender"),
         )
 
     def tripo_api_key(self) -> str | None:

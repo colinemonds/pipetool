@@ -295,7 +295,11 @@ class Graph:
                 node.inputs[f"style_reference_{index}"] = confined(
                     self.paths.data_root, f"art/styles/{reference}"
                 )
-        schema = PROVIDER_SETTINGS.get(node.processor) or PROCESSORS[node.processor].settings
+        processor = PROCESSORS[node.processor]
+        schema = PROVIDER_SETTINGS.get(node.processor) or processor.settings
+        if node.processor == "blender.lod" and processor.run is blender.run:
+            if Path(node.outputs["main"]).suffix.lower() == ".glb" or "target_triangles" in settings:
+                schema = blender.LodSettings
         return schema.model_validate(settings).model_dump() if schema else settings
 
 
@@ -359,6 +363,14 @@ def compile_asset(paths: WorkspacePaths, file: Path, recipes: dict) -> tuple[Ass
     return definition, recipe, overrides
 
 
+def input_path(paths: WorkspacePaths, directory: Path, file: str) -> Path:
+    project_path = confined(paths.data_root, file)
+    if project_path.is_file():
+        return project_path
+    asset_path = confined(directory, file)
+    return asset_path if asset_path.is_file() else project_path
+
+
 def compile_node(paths: WorkspacePaths, directory: Path, key: Key, step: Step, override: Override | None, approval) -> Node:
     bindings = step.inputs | (override.inputs if override else {})
     processor = step.uses
@@ -371,14 +383,14 @@ def compile_node(paths: WorkspacePaths, directory: Path, key: Key, step: Step, o
     for port, binding in bindings.items():
         identifier(port)
         inputs[port] = (
-            confined(paths.data_root, binding.file) if binding.file is not None
+            input_path(paths, directory, binding.file) if binding.file is not None
             else OutputRef(Key(binding.asset or key.asset, binding.step), binding.output)
         )
     if override and override.file is not None:
         if len(step.outputs) != 1:
             raise ConfigError("a file source requires exactly one output")
         processor = "source"
-        source = confined(directory, override.file)
+        source = input_path(paths, directory, override.file)
         if "morph_compatible" in step.checks:
             if "main" not in inputs:
                 raise ConfigError("a morph source requires a main base input")
@@ -420,7 +432,9 @@ def load_graph(paths: WorkspacePaths) -> Graph:
                 )
         except (ConfigError, ValidationError) as error:
             raise ConfigError(f"{file}: {error}") from error
-    contracts = blender.OPERATIONS | NATIVE_VALIDATORS
+    contracts = {
+        name: contract for name, contract in blender.OPERATIONS.items() if PROCESSORS[name].run is blender.run
+    } | NATIVE_VALIDATORS
     for node in nodes.values():
         for port, binding in node.inputs.items():
             if isinstance(binding, OutputRef):

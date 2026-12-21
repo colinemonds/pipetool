@@ -250,14 +250,16 @@ class Runner:
                 dependencies["studio_tools"] = hash_file(Path(studio_mcp.__file__))[0]
                 if studio_sources:
                     dependencies["studio_sources"] = fingerprint(studio_sources)
-        elif node.processor in blender.OPERATIONS:
+        elif processor.run is blender.run:
             tools = {"blender": self.require_blender()}
             dependencies = {
                 "processor_script": hash_file(Path(blender.__file__))[0],
                 "blender_script": hash_file(blender.EXPORT_SCRIPT)[0],
                 "file_formats": hash_file(Path(formats.__file__))[0],
             }
-            if node.processor != "blender.export":
+            if node.processor == "blender.lod" and "target_triangles" in settings:
+                dependencies["blender_operation"] = hash_file(blender.LOD_SCRIPT)[0]
+            elif node.processor != "blender.export":
                 dependencies["blender_operation"] = hash_file(blender.PROCESS_SCRIPT)[0]
             if node.processor in validation_contract.BLENDER:
                 dependencies |= self.blender_validation_dependencies
@@ -618,7 +620,7 @@ class Runner:
             }
             for path in staged_outputs.values():
                 path.parent.mkdir(parents=True, exist_ok=True)
-            if node.processor in blender.OPERATIONS:
+            if processor.run is blender.run:
                 processor.run(node.processor, staged_inputs, descriptor.settings, staged_outputs, self.providers.blender_executable)
             elif node.processor in validation_contract.NATIVE:
                 processor.run(node.processor, staged_inputs, descriptor.settings, staged_outputs)

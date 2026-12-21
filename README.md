@@ -93,7 +93,7 @@ Use `blender.lod` to reduce a self-contained GLB or Blender scene to a triangle 
     checks: [glb_readable]
 ```
 
-The budget defaults to 200,000 triangles and applies to the meshes in the active scene before any other Blender modifiers. Blender keeps object transforms, pivots, materials, and UVs on retained faces. Choose `.glb` or `.blend` for the output. An input already within budget passes through byte for byte when its format matches the output. Reducing meshes with morph targets or an unattainable budget fails the step. Compressed GLBs require the corresponding Blender importer support.
+For a `.glb` output, the budget defaults to 200,000 triangles. Set `target_triangles` explicitly to produce a single reduced `.blend`. A `.blend` output can also contain multiple named levels using `levels` as described below. The single budget applies to the meshes in the active scene before any other Blender modifiers. Blender keeps object transforms, pivots, materials, and UVs on retained faces. An input already within budget passes through byte for byte when its format matches the output. Reducing meshes with morph targets or an unattainable budget fails the step. Compressed GLBs require the corresponding Blender importer support.
 
 ## Review and publish assets
 

@@ -60,7 +60,7 @@ approval:
 - Each input from another step identifies both the source step and its output. For another object, also specify its asset ID. See the [bandit example](examples/bandit.yaml). Record dependencies on shared styles and presets as well.
 - In this weapon workflow, length is in meters and LOD levels are descending target triangle counts. Reject unknown steps, unresolved inputs, cycles and invalid values before scheduling work.
 
-To use an existing image, replace the reference block with a file source relative to `pipeline/`. Project references can live in `pipeline/art/`, while authored files remain in their asset directory and are addressed through `assets/<asset-id>/...`.
+To use an existing image, replace the reference block with a file source. Pipetool looks for file sources and file inputs relative to `pipeline/` first, then in the asset directory. Use `art/...` for shared project references and `assets/<asset-id>/...` to address an authored asset file explicitly.
 
 ```yaml
 reference:
