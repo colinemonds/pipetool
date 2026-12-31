@@ -208,6 +208,31 @@ To switch an individual asset whose recipe uses `imagegen`, set `generator: open
 - [Asset file formats](docs/asset-pipeline/asset-pipeline-formats.md) and [recipe contracts](docs/asset-pipeline/recipe-format.md), with YAML examples
 - [Feature requirements](docs/asset-pipeline/asset-pipeline-features.md) and [implementation plan](docs/asset-pipeline/implementation-plan.md)
 
+## Generate meshoptimizer LODs
+
+Install Node.js and run `npm ci` in the Pipetool checkout. In an npm workspace
+that includes Pipetool, run `npm ci` at the workspace root instead.
+
+`meshopt.lod` accepts a triangle GLB on `main` and writes one GLB per configured
+level. Match the names in `settings.levels` to the output ports. Each level uses
+the same source mesh and preserves the scene hierarchy and materials. The processor
+welds identical vertices, removes collapsed triangles, and considers normals,
+UVs and vertex colors during simplification. The error limit and mesh seams can
+keep the output above the target triangle ratio.
+
+```yaml
+  lods:
+    uses: meshopt.lod
+    inputs:
+      main: {step: model, output: main}
+    settings:
+      levels:
+        main: {ratio: 0.5, error: 0.01}
+        far: {ratio: 0.2, error: 0.025, lock_border: true}
+    outputs: {main: lod1.glb, far: lod2.glb}
+    checks: [glb_readable]
+```
+
 ## Run the tests
 
 From the Pipetool checkout, run `uv run --locked pytest`.

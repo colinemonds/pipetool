@@ -19,13 +19,20 @@ from generators.openrouter import PROCESSOR as OPENROUTER_IMAGEGEN, OpenRouterIm
 from generators.studio_mcp import StudioSettings
 from generators.studio_operations import SCHEMAS as STUDIO_OPERATIONS
 from generators.tripo import TripoSettings
-from processors import blender, blender_script
+from processors import blender, blender_script, gltf_bundle, meshopt
 from processors.local import PROCESSORS as LOCAL_PROCESSORS, Processor
 from validators.contract import NATIVE as NATIVE_VALIDATORS, REPORT_PROCESSORS
 
 PROCESSORS = LOCAL_PROCESSORS | {
     name: Processor(generative=True) for name in (OPENROUTER_IMAGEGEN, "tripo.studio", *STUDIO_OPERATIONS)
 } | {
+    gltf_bundle.PROCESSOR: Processor(
+        revision=gltf_bundle.revision, settings=gltf_bundle.Settings, run=gltf_bundle.run,
+    ),
+    meshopt.PROCESSOR: Processor(
+        revision=meshopt.revision, settings=meshopt.MeshoptLodSettings,
+        inputs=frozenset({"main"}), run=meshopt.run,
+    ),
     blender_script.PROCESSOR: Processor(
         revision=blender_script.revision, settings=blender_script.ScriptSettings,
         run=blender_script.run,

@@ -23,8 +23,8 @@ from core.store import (
     fingerprint, hash_file, read_json, verified_copy, write_json,
 )
 from processors import local
-from generators import codex, openrouter, studio_mcp, studio_operations, tripo
-from processors import blender, blender_script, formats
+from generators import codex, openrouter, studio_cache, studio_mcp, studio_operations, tripo
+from processors import blender, blender_script, formats, gltf_bundle, meshopt
 from validators import contract as validation_contract, gltf, native, report as validation_report
 
 READY = {"source", "alias", "current", "reuse", "restore", "built"}
@@ -68,6 +68,11 @@ class Prepared:
     lock: dict
     selected: dict
     studio_sources: dict[str, str] = field(default_factory=dict)
+    legacy_descriptors: dict[str, Descriptor] = field(default_factory=dict)
+
+    @property
+    def compatible_fingerprints(self) -> tuple[str, ...]:
+        return (self.fingerprint, *self.legacy_descriptors)
 
 
 def generated_path(node: Node, relative: str) -> Path:
@@ -231,25 +236,25 @@ class Runner:
             )
         external = node.processor in EXTERNAL
         studio_sources = {}
+        studio_operation = None
         tools = {}
         if processor.run is None and not external:
             return Action("blocked", f"processor {node.processor} is unavailable", changes)
         if external:
             self.check_provider_contract(node, settings, inputs)
-            script = {
-                "tripo": tripo, "tripo.studio": studio_mcp, openrouter.PROCESSOR: openrouter,
-            }.get(node.processor, codex)
-            if node.processor in studio_operations.SCHEMAS:
-                script = studio_operations
-                studio_sources = self.studio_sources(node, inputs, settings)
-            dependencies = {
-                "processor_script": hash_file(Path(script.__file__))[0],
-                "file_formats": hash_file(Path(formats.__file__))[0],
-            }
-            if script is studio_operations:
-                dependencies["studio_tools"] = hash_file(Path(studio_mcp.__file__))[0]
+            if EXTERNAL[node.processor] == "tripo_studio":
+                studio_operation = studio_cache.operation(node.processor, inputs, settings)
+                dependencies = {}
+                if node.processor in studio_operations.SCHEMAS:
+                    studio_sources = self.studio_sources(node, inputs, settings)
                 if studio_sources:
                     dependencies["studio_sources"] = fingerprint(studio_sources)
+            else:
+                script = {"tripo": tripo, openrouter.PROCESSOR: openrouter}.get(node.processor, codex)
+                dependencies = {
+                    "processor_script": hash_file(Path(script.__file__))[0],
+                    "file_formats": hash_file(Path(formats.__file__))[0],
+                }
         elif processor.run is blender.run:
             tools = {"blender": self.require_blender()}
             dependencies = {
@@ -265,6 +270,8 @@ class Runner:
                 dependencies |= self.blender_validation_dependencies
         elif node.processor in validation_contract.NATIVE:
             dependencies = self.validation_dependencies | {"processor_script": hash_file(Path(native.__file__))[0]}
+        elif processor.run in (meshopt.run, gltf_bundle.run):
+            dependencies = {}
         else:
             if node.processor == blender_script.PROCESSOR and (
                 "script" not in inputs or inputs.keys() - {"script", "model"}
@@ -274,13 +281,20 @@ class Runner:
                 raise ConfigError(f"{node.key}: expected script, optional model and one GLB or Blender output")
             dependencies = {"processor_script": self.script_hash}
         revision = processor.revision() if callable(processor.revision) else processor.revision
+        if studio_operation is not None:
+            revision = f"{studio_operation}:{studio_cache.CACHE_REVISIONS[studio_operation]}"
         descriptor = Descriptor(
             version=1, processor=node.processor, revision=revision, settings=settings,
             inputs={port: item.digest for port, item in inputs.items()}, outputs=node.outputs,
             dependencies=dependencies, tools=tools,
         )
         fp = fingerprint(descriptor.model_dump())
-        return Prepared(descriptor, fp, inputs, changes, lock, selected, studio_sources)
+        legacy = {}
+        if studio_operation is not None:
+            for hashes in studio_cache.legacy_dependencies(studio_operation):
+                old = descriptor.model_copy(update={"revision": "1", "dependencies": dependencies | hashes})
+                legacy[fingerprint(old.model_dump())] = old
+        return Prepared(descriptor, fp, inputs, changes, lock, selected, studio_sources, legacy)
 
     def visit(
         self, node: Node, *, connection: sqlite3.Connection | None = None,
@@ -292,25 +306,27 @@ class Runner:
         if isinstance(prepared, Action):
             return prepared
         fp, selected = prepared.fingerprint, prepared.selected
+        compatible = prepared.compatible_fingerprints
+        selected_fp = selected.get("fingerprint")
         missing = self.generated_missing(node, selected)
         generative = PROCESSORS[node.processor].generative
         decisions = {
             entry["candidate"]: entry for entry in prepared.lock.get("decisions", [])
-            if entry.get("step") == node.key.step and entry.get("fingerprint") == fp
+            if entry.get("step") == node.key.step and entry.get("fingerprint") in compatible
             and not entry.get("purpose")
         }
         pending = [
             entry for entry in pending_candidates(prepared.lock, node.key.step)
-            if entry.get("fingerprint") == fp and not entry.get("purpose")
+            if entry.get("fingerprint") in compatible and not entry.get("purpose")
         ]
         stored = (
-            self.store.get(fp, selected["candidate"]) if selected.get("fingerprint") == fp else None
+            self.store.get(selected_fp, selected["candidate"]) if selected_fp in compatible else None
         )
         matching = stored[1] if stored else None
         if matching is not None and decisions.get(matching.result_id, {}).get("decision") == "rejected":
             raise ArtifactError("the active selection has been rejected")
         if validate:
-            if selected.get("fingerprint") != fp:
+            if selected_fp not in compatible:
                 return Action("blocked", "no current selection to validate", prepared.changes, fp=fp)
             if matching is None or missing:
                 raise ArtifactError("selected result or materialized output is missing")
@@ -327,7 +343,7 @@ class Runner:
         for entry in reversed(tuple(decisions.values())):
             if entry.get("decision") != "approved":
                 continue
-            approved = self.store.get(fp, entry["candidate"])
+            approved = self.store.get(entry["fingerprint"], entry["candidate"])
             if approved is None:
                 raise RestoreRequired(f"restore approved candidate {entry['candidate']}")
             path, result = approved
@@ -340,11 +356,11 @@ class Runner:
                 select=connection is not None,
                 status="approved" if entry["policy"] == "manual" else "complete",
             )
-        eligible = [
-            result for result in self.store.find(fp, connection)
+        eligible = sorted((
+            result for key in compatible for result in self.store.find(key, connection)
             if result.kind == ("generative" if generative else "deterministic")
             and (not generative or (result.origin.asset, result.origin.step) == (node.key.asset, node.key.step))
-        ]
+        ), key=lambda result: (result.created_at, result.result_id))
         if not generative and len({tuple(sorted(output_hashes(result).items())) for result in eligible}) > 1:
             raise ArtifactError("multiple results disagree for this deterministic fingerprint")
         by_id = {result.result_id: result for result in eligible}
@@ -388,18 +404,20 @@ class Runner:
                 prepared.changes, fp=fp,
             )
         reason = "no matching result" if not selected else (
-            "selected result is missing from local storage" if selected.get("fingerprint") == fp
+            "selected result is missing from local storage" if selected_fp in compatible
             else "resolved inputs or processor contract changed"
         )
         if connection is None:
             if node.processor in EXTERNAL:
-                active = [job for _, job in self.jobs.entries(node.key) if active_job(job, fp)]
+                active = [job for _, job in self.jobs.entries(node.key) if any(
+                    active_job(job, key) for key in compatible
+                )]
                 if active:
                     job = active[-1]
                     states = {"prepared", "submitted", "downloaded"}
                     if job["provider"] == "tripo_studio":
                         states.update({"submitting", "uncertain"})
-                    resumable = job["fingerprint"] == fp and job["state"] in states
+                    resumable = job["fingerprint"] in compatible and job["state"] in states
                     reason = f"provider job {job['request_id']} is {job['state']}"
                     return Action("build" if resumable else "blocked", reason, prepared.changes, fp=fp)
             return Action("build", reason, prepared.changes, fp=fp)
@@ -417,6 +435,11 @@ class Runner:
         suffix = Path(node.outputs["main"]).suffix.lower()
         if set(node.outputs) != {"main"}:
             raise ConfigError(f"{node.key}: provider requires a single main output")
+        if node.processor in {"tripo.studio", studio_operations.SMART_MESH} and set(inputs) & set(studio_mcp.VIEWS):
+            if (settings.get("prompt") is not None or "front" not in inputs or len(inputs) < 2
+                    or set(inputs) - set(studio_mcp.VIEWS) or suffix != ".glb"):
+                raise ConfigError(f"{node.key}: Studio multiview requires front and at least one of left, back, or right, no prompt, and GLB output")
+            return
         if node.processor in {"tripo", "tripo.studio"}:
             text = node.processor == "tripo.studio" and settings.get("prompt") is not None
             expected = set() if text else {"main"}
@@ -481,6 +504,7 @@ class Runner:
         (path, result), forced = self.jobs.execute(
             node.key, prepared.descriptor, prepared.inputs, force=force, offline=self.offline,
             referenced=referenced, run_id=self.run_id, wait=wait, studio_sources=prepared.studio_sources,
+            legacy_descriptors=prepared.legacy_descriptors,
         )
         graph = load_graph(self.graph.paths)
         updated = graph.nodes.get(node.key)

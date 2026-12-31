@@ -58,8 +58,23 @@ Use `studio login --print-url` to print the sign-in link in the terminal when br
 
 Select the operation with `uses` in the recipe. All Studio processors share the checkout's Studio authorization and credit pool. The CLI refreshes the access token during ordinary connections. Tripo documents a 30-day inactivity window for the underlying authorization. If it lapses or is revoked, run `studio login` again. [Tripo Studio MCP guide](https://www.tripo3d.ai/product-doc/studio/mcp/mcp-guide)
 
+Studio fingerprints use compatibility revisions per operation. HD image, text,
+and multiview generation have separate revisions. Adding an operation or
+refactoring a shared module does not invalidate compatible results. When an
+implementation change makes earlier results incompatible, increment only the
+affected revision in `generators/studio_cache.py`. Inputs, settings, outputs,
+and upstream Studio model IDs still participate in the fingerprint. New job
+records retain the Studio source hashes as provenance.
+
+The initial revisions also accept the specific historical descriptor snapshots
+listed in that module. Pipetool verifies results and checks their current inputs
+before reusing them. Existing approvals and resumable jobs keep their original
+fingerprints. A revision bump drops the historical compatibility for that
+operation.
+
 | `uses` | Input ports | `main` output | Settings |
 | --- | --- | --- | --- |
+| `tripo.studio` | `main` PNG or JPEG, no ports with `settings.prompt`, or `front` plus at least one of `left`, `back`, and `right` | HD `.glb` | Named views select Studio HD multiview and cannot be combined with a prompt. |
 | `tripo.studio.smart_mesh` | `main` PNG or JPEG, or no ports with `settings.prompt` | `.glb` | `face_limit` defaults to 5000. `quad` and `texture` default to `false`. Use `model: Nexus-v2.0-20260801` for P2.0. |
 | `tripo.studio.low_poly` | `main` GLB | `.glb` | `face_limit` defaults to 10000. `quad` and `do_bake` default to `false`. |
 | `tripo.studio.rig` | `main` GLB | Skinned `.glb` | `topology` defaults to `biped` and `spec` to `mixamo`. |

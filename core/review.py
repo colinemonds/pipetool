@@ -103,7 +103,7 @@ class Review:
         prepared = self.prepared(node)
         if entry.get("purpose") == "reapply":
             if (
-                prepared.selected.get("fingerprint") != prepared.fingerprint
+                prepared.selected.get("fingerprint") not in prepared.compatible_fingerprints
                 or prepared.selected.get("candidate") != entry["base_candidate"]
             ):
                 raise BlockedError(f"{result.result_id}: selected base or inputs changed during review")
@@ -118,7 +118,7 @@ class Review:
             if hashes != result.descriptor.inputs:
                 raise BlockedError(f"{result.result_id}: reconciliation inputs changed during review")
             return prepared, context
-        if prepared.fingerprint != result.fingerprint:
+        if result.fingerprint not in prepared.compatible_fingerprints:
             raise BlockedError(f"{result.result_id}: candidate inputs changed during review")
         return prepared, None
 
@@ -262,7 +262,7 @@ class Review:
             self.overrides.resolve(node, context, strategy)
             return {"conflict": conflict_report(context), "strategy": strategy}
         prepared = self.prepared(node)
-        if prepared.fingerprint != result.fingerprint:
+        if result.fingerprint not in prepared.compatible_fingerprints:
             raise BlockedError(f"{node.key}: current inputs require an accepted replacement before reapplication")
         filenames = result.descriptor.outputs
         effective, _ = self.overrides.scan(node, filenames, files_for_result(self.store, result))

@@ -18,6 +18,8 @@ from processors.formats import jpeg, png
 UPLOAD = "tripo_create_image_upload_grant"
 GENERATE = "tripo_image_to_model"
 GENERATE_TEXT = "tripo_text_to_model"
+GENERATE_MULTIVIEW = "tripo_multiview_to_model"
+VIEWS = ("front", "left", "back", "right")
 TASK = "tripo_get_model_task"
 LOOKUP = "tripo_get_model_task_by_idempotency_key"
 EXPORT = "tripo_export_model"
@@ -149,7 +151,7 @@ async def catalogue(auth: Path, *, login: bool = False, print_url: bool = False)
             "missing_tools": sorted(TOOLS - tools.schemas.keys()),
             "input_schemas": {
                 name: tools.schemas[name]
-                for name in sorted((TOOLS | {GENERATE_TEXT}) & tools.schemas.keys())
+                for name in sorted((TOOLS | {GENERATE_TEXT, GENERATE_MULTIVIEW}) & tools.schemas.keys())
             },
         }
 
@@ -244,7 +246,8 @@ async def wait_for_task(tools, task_id):
 
 async def model(tools, job, reference, settings, save):
     prompt = settings.get("prompt")
-    generation_tool = GENERATE_TEXT if prompt else GENERATE
+    multiview = isinstance(reference, dict)
+    generation_tool = GENERATE_MULTIVIEW if multiview else GENERATE_TEXT if prompt else GENERATE
     task_id = job.get("remote_id")
     if task_id is None:
         key = job["request_id"]
@@ -260,12 +263,17 @@ async def model(tools, job, reference, settings, save):
                 fields.append((("delight",), settings["delight"]))
             if settings.get("face_limit") is not None:
                 fields.append((("face_limit",), settings["face_limit"]))
-            if prompt:
+            if multiview:
+                for view in VIEWS:
+                    if view in reference:
+                        fields.append(((view,), await upload(tools, reference[view])))
+                fields.append((("family",), "hd"))
+            elif prompt:
                 fields.append((("prompt_text",), prompt))
             else:
                 image = await upload(tools, reference)
                 fields.append((("image_key", "object_key", "image_object_key"), image))
-            args = tools.args(generation_tool, fields, (("family", "hd"),))
+            args = tools.args(generation_tool, fields, () if multiview else (("family", "hd"),))
             save("submitting")
             try:
                 task = envelope(await tools.call(generation_tool, args), "task", "model_task")
@@ -329,7 +337,10 @@ async def export(tools, job, model_id, save):
 async def run(auth, job, reference, output, settings, save):
     async with connect(auth) as session:
         tools = await StudioTools.discover(session)
-        required = MODEL_TOOLS | {GENERATE_TEXT} if settings.get("prompt") else TOOLS
+        if isinstance(reference, dict):
+            required = MODEL_TOOLS | {UPLOAD, GENERATE_MULTIVIEW}
+        else:
+            required = MODEL_TOOLS | {GENERATE_TEXT} if settings.get("prompt") else TOOLS
         missing = required - tools.schemas.keys()
         if missing:
             raise ProviderUnavailable("Tripo Studio is missing required tools: " + ", ".join(sorted(missing)))

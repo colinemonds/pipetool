@@ -14,7 +14,7 @@ from core.provider_config import ProviderConfig
 from core.state import timestamp
 from core.store import (
     ArtifactError, BlockedError, Descriptor, File, RestoreRequired, Store, atomic_file,
-    fingerprint, read_json, verified_copy, write_json,
+    fingerprint, hash_file, read_json, verified_copy, write_json,
 )
 from generators.codex import Codex
 from generators.openrouter import PROCESSOR as OPENROUTER_IMAGEGEN, OpenRouter
@@ -143,6 +143,7 @@ class Jobs:
         self, key: Key, descriptor: Descriptor, inputs: dict[str, File], *,
         force: bool, offline: bool, referenced: set[str], run_id: str, wait=nullcontext,
         studio_sources: dict[str, str] | None = None,
+        legacy_descriptors: dict[str, Descriptor] | None = None,
     ):
         lock = self.guard(key)
         try:
@@ -150,31 +151,38 @@ class Jobs:
         except portalocker.exceptions.LockException as error:
             raise BlockedError("provider job is active in another invocation") from error
         try:
-            return self._execute(key, descriptor, inputs, force, offline, referenced, run_id, wait, studio_sources or {})
+            return self._execute(
+                key, descriptor, inputs, force, offline, referenced, run_id, wait,
+                studio_sources or {}, legacy_descriptors or {},
+            )
         finally:
             lock.release()
 
-    def _execute(self, key, descriptor, inputs, force, offline, referenced, run_id, wait, studio_sources):
+    def _execute(self, key, descriptor, inputs, force, offline, referenced, run_id, wait, studio_sources,
+                 legacy_descriptors):
         fp = fingerprint(descriptor.model_dump())
         entries = self.entries(key)
+        compatible = {fp, *legacy_descriptors}
         for path, job in entries:
-            if job["state"] == "prepared" and job["fingerprint"] != fp and not offline:
+            if job["state"] == "prepared" and job["fingerprint"] not in compatible and not offline:
                 self.transition(path, job, "abandoned")
-        active = [(path, job) for path, job in entries if active_job(job, fp)]
+        active = [(path, job) for path, job in entries if any(active_job(job, value) for value in compatible)]
         if len(active) > 1:
             raise BlockedError("multiple active provider jobs need reconciliation")
         if active:
             path, job = active[0]
-            if job["fingerprint"] != fp:
+            if job["fingerprint"] not in compatible:
                 raise BlockedError(f"provider job {job['request_id']} has stale inputs; reconcile it first")
+            fp = job["fingerprint"]
+            descriptor = legacy_descriptors.get(fp, descriptor)
             if force and not job.get("forced"):
                 raise BlockedError(f"resume existing provider job {job['request_id']} with build first")
         else:
             for path, job in reversed(entries):
-                if job["fingerprint"] != fp or job["request_id"] in referenced:
+                if job["fingerprint"] not in compatible or job["request_id"] in referenced:
                     continue
                 if job["state"] == "recorded" and (not force or job.get("forced")):
-                    recorded = self.store.get(fp, job["request_id"])
+                    recorded = self.store.get(job["fingerprint"], job["request_id"])
                     if recorded is None:
                         raise RestoreRequired(f"restore recorded provider result {job['request_id']}")
                     return recorded, job.get("forced", False)
@@ -190,6 +198,10 @@ class Jobs:
                 "output_filename": descriptor.outputs["main"],
                 "provider": EXTERNAL[descriptor.processor], "forced": force, "created_at": timestamp(),
             }
+            if job["provider"] == "tripo_studio":
+                job["provenance"] = {"studio_tools": hash_file(Path(studio_mcp.__file__))[0]}
+                if descriptor.processor in studio_operations.SCHEMAS:
+                    job["provenance"]["studio_operations"] = hash_file(Path(studio_operations.__file__))[0]
             self.transition(path, job, "prepared")
         if job["state"] == "submitting" and job["provider"] != "tripo_studio":
             self.transition(path, job, "uncertain")
@@ -220,6 +232,7 @@ class Jobs:
                 key, descriptor, {"main": output}, kind="generative", persistent=True,
                 result_id=job["request_id"], provider=job["provider"],
                 task_id=job.get("remote_id"), usage=job.get("usage"), provider_refs=provider_refs or None,
+                provenance=job.get("provenance"),
             )
         elif existing[1].outputs["main"].integrity != (item.digest, item.size):
             raise ArtifactError(f"provider job {job['request_id']} disagrees with its stored result")
@@ -250,10 +263,12 @@ class Jobs:
                             studio_sources, save,
                         ))
                     else:
-                        reference = (
-                            self.stage(path.parent, inputs, provider)["main"]
-                            if job["state"] == "prepared" and "main" in inputs else None
-                        )
+                        staged = self.stage(path.parent, inputs, provider) if job["state"] == "prepared" else {}
+                        if "front" in inputs:
+                            # Keep the multiview route during recovery without re-uploading images.
+                            reference = staged
+                        else:
+                            reference = staged.get("main")
                         usage = asyncio.run(studio_mcp.run(
                             self.studio_auth, job, reference, staged_download, descriptor.settings, save,
                         ))

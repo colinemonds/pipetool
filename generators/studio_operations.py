@@ -181,10 +181,14 @@ async def operation_inputs(tools, job, staged, sources, settings, save):
     if processor == MOTION:
         return {"segments": settings["segments"]}
     if processor == SMART_MESH:
-        reference = (
-            {"prompt_text": settings["prompt"]} if settings["prompt"] is not None
-            else {"image_key": await studio.upload(tools, staged["main"])}
-        )
+        if "front" in staged:
+            reference = {
+                view: await studio.upload(tools, staged[view]) for view in studio.VIEWS if view in staged
+            }
+        elif settings["prompt"] is not None:
+            reference = {"prompt_text": settings["prompt"]}
+        else:
+            reference = {"image_key": await studio.upload(tools, staged["main"])}
         return {
             **reference, "family": "smart_mesh",
             "model_version": settings["model"], "face_limit": settings["face_limit"],
@@ -243,7 +247,11 @@ async def run(auth, job, staged, target, settings, sources, save):
         creation = CREATION_TOOLS[processor]
         required = {creation, studio.TASK, studio.LOOKUP}
         if processor == SMART_MESH:
-            if settings["prompt"] is None:
+            if "front" in staged:
+                required.remove(creation)
+                creation = studio.GENERATE_MULTIVIEW
+                required.update({creation, studio.UPLOAD})
+            elif settings["prompt"] is None:
                 required.add(studio.UPLOAD)
             else:
                 required.remove(creation)
